@@ -3,7 +3,7 @@
 """
 Mcmods_server.py - Minecraft server mod/datapack manager (Modrinth)
 
-Version: R_1.10 (2026-12-09)
+Version: R_1.10.1 (2026-12-09)
 
 Multi-profile server variant of Mcmods_templatev2.py (each profile is one
 server's mod/datapack set). The profile is the first CLI argument, e.g.
@@ -101,7 +101,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-SCRIPT_VERSION      = "R_1.10"
+SCRIPT_VERSION      = "R_1.10.1"
 SCRIPT_VERSION_DATE = "2026-12-09"
 SCRIPT_DIR          = Path(__file__).parent
 
@@ -1838,7 +1838,9 @@ def _print_own_list(config, dest_dir):
     for e in own:
         newest, state, err = _own_check(e, dest_dir)
         if state == "error":
-            note = "  " + yellow(f"⚠ {err}")
+            # The folder itself is printed on the "from" line below — keep this short.
+            short = "build folder not found" if not Path(e["dir"]).is_dir() else "no matching .jar in the build folder"
+            note = "  " + yellow(f"⚠ {short}")
         elif state in ("updated", "rebuilt"):
             note = "  " + cyan(f"(newer build waiting: {newest.name} — run 'upgrade')")
         elif state == "recopied":
