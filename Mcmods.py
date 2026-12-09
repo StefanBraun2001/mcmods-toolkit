@@ -3,7 +3,7 @@
 """
 Mcmods.py - Minecraft mod/resourcepack/shaderpack manager (Modrinth + manual)
 
-Version: R_1.10.1 (2026-12-09)
+Version: R_1.10.2 (2026-12-09)
 
 Single script for every game profile (Main, Side, a test install, ...). The
 profile is now the first CLI argument instead of being baked into the
@@ -167,7 +167,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-SCRIPT_VERSION      = "R_1.10.1"
+SCRIPT_VERSION      = "R_1.10.2"
 SCRIPT_VERSION_DATE = "2026-12-09"
 SCRIPT_DIR          = Path(__file__).parent
 
@@ -664,7 +664,8 @@ def _legacy_candidates(config, entry):
     return out
 
 
-def _try_legacy_fallback(entry, entry_path_dir, candidates, loader, name, slug, is_shader=False):
+def _try_legacy_fallback(entry, entry_path_dir, candidates, loader, name, slug, is_shader=False,
+                         keep_file=False):
     """
     Try each candidate MC version in order until one has a downloadable
     release, downloading and flagging the entry legacy_active on success.
@@ -672,6 +673,8 @@ def _try_legacy_fallback(entry, entry_path_dir, candidates, loader, name, slug, 
     (active: bool, chosen_version_or_None, errors: [(name, msg), ...]).
     If nothing works, any existing file is deleted and the entry is marked
     pending — same fail-safe as before, just generalized across candidates.
+    keep_file=True (resource/shader/datapacks): an existing file is kept and
+    the entry marked outdated instead, as without any legacy list.
     """
     errors = []
 
@@ -720,6 +723,12 @@ def _try_legacy_fallback(entry, entry_path_dir, candidates, loader, name, slug, 
     # Nothing worked — same fail-safe mods/packs already had for a single
     # legacy version: don't strand a stale file, delete it and mark pending
     # so the next 'upgrade' retries the current version from scratch.
+    # Packs usually still work on newer versions, so they keep their file.
+    if keep_file and entry.get("file") and (Path(entry_path_dir) / entry["file"]).exists():
+        entry["outdated"]      = True
+        entry["legacy_active"] = False
+        entry.pop("legacy_active_version", None)
+        return False, None, errors
     if entry.get("file"):
         delete_file(entry_path_dir, entry["file"])
         entry["file"] = None
@@ -791,7 +800,8 @@ def upgrade_pack_category(config, category_key, dir_key, loader, keep_outdated=T
                 patched.append((name, _patch_state(pack, packs_dir), pack.get("file")))
             elif candidates:
                 active, chosen, legacy_errors = _try_legacy_fallback(
-                    pack, packs_dir, candidates, loader, name, slug, is_shader=is_shader
+                    pack, packs_dir, candidates, loader, name, slug, is_shader=is_shader,
+                    keep_file=keep_outdated
                 )
                 dirty = True
                 errors.extend(legacy_errors)

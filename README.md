@@ -1,6 +1,6 @@
 # Minecraft Mod Manager — README
 
-**Script:** `Mcmods.py` — **Version:** R_1.10.1 (2026-12-09)
+**Script:** `Mcmods.py` — **Version:** R_1.10.2 (2026-12-09)
 
 This script automatically downloads and updates your Minecraft mods, resource packs, shader packs, and datapacks from [Modrinth](https://modrinth.com). Instead of hunting down updates manually, you just run one command and everything gets updated at once.
 
@@ -405,7 +405,7 @@ Many authors publish builds tagged with a release candidate (e.g. `26.4-rc-2`) t
 2. **Use your own JAR for mods that have no build at all** — drop the file in and mark it with `link_patch` or `patch_on` (see [Patched Files](#patched-files-using-your-own-jar-until-the-author-updates)). It's kept until Modrinth has a release, then replaced automatically.
 3. **Remove the RC list once things have settled:** `legacy_off_global`. Unlike per-entry lists, the global list is never cleared on its own, and `set-version` doesn't touch it either. If you leave it in place, the next version bump would still try the old `26.4-rc` builds as a fallback.
 
-Keep in mind that a configured fallback list changes what happens when *nothing* is found: the file is deleted and the entry goes PENDING (see the caveat under [Legacy Fallback](#legacy-fallback-for-mods)). A patched entry is exempt from this; it always keeps your file.
+Keep in mind that a configured fallback list changes what happens to a **mod** when *nothing* is found: the file is deleted and the entry goes PENDING (see the caveat under [Legacy Fallback](#legacy-fallback-for-mods)). A patched entry is exempt from this; it always keeps your file. Resource packs, shader packs and datapacks keep their file and show OUTDATED.
 
 ---
 
@@ -618,7 +618,7 @@ python Mcmods.py <profile> legacy_off_dp packslug
 
 Behaves the same as the mod version — shows as **LEGACY:\<version>** in `list` and the upgrade summary, switches back automatically once a current-version release appears, and `legacy_off_*` deletes a still-active legacy file and immediately runs `upgrade` to fetch the current version (or just clears the setting if there's no active legacy file). This is a separate mechanism from the existing **OUTDATED** status: without any legacy fallback set (per-entry or global) for a pack, an unavailable current version is simply kept as-is (OUTDATED); with one set, the script actively fetches a specific other release instead.
 
-**A caveat carried over from how this has always worked**: if none of the configured candidates (global + per-entry combined) have a release either, the existing file is deleted and the entry marked PENDING — it does not fall back to "just keep what's there." This only matters once a legacy fallback is actually configured; without one, an unavailable pack simply stays OUTDATED with its current file untouched.
+If none of the configured candidates (global + per-entry combined) have a release either, the pack keeps its current file and is marked OUTDATED, the same as without any fallback. Only if there's no file on disk does it go PENDING. (Before R_1.10.2 the file was deleted in this case, which wiped packs as soon as a global RC list was set.)
 
 ### Modrinth Request Throttling
 
