@@ -1,6 +1,6 @@
 # Minecraft Mod Manager — README
 
-**Script:** `Mcmods.py` — **Version:** R_1.9.2 (2026-09-26)
+**Script:** `Mcmods.py` — **Version:** R_1.10 (2026-12-09)
 
 This script automatically downloads and updates your Minecraft mods, resource packs, shader packs, and datapacks from [Modrinth](https://modrinth.com). Instead of hunting down updates manually, you just run one command and everything gets updated at once.
 
@@ -271,6 +271,84 @@ python Mcmods.py <profile> update_manual_dp <name-or-filename> <new_filename>   
 
 The new file must already be sitting in the managed folder (mods/resourcepacks/shaderpacks directory, or the datapack depot folder) — this only updates the script's record and deletes the old file, it doesn't fetch anything itself. The entry keeps its name; only the tracked filename changes. For shader packs, the `.txt` config sidecar (if any) is renamed to match automatically, same as it would be for a Modrinth-managed pack.
 
+> If the file is a mod you **build yourself**, use an [own mod](#own-mods-mods-you-build-yourself) instead. It picks up new builds automatically, with no `update-manual` needed.
+
+---
+
+## Own Mods (Mods You Build Yourself)
+
+If you develop a mod yourself, or build someone else's from source, you can link its project on your PC to a profile. On every `upgrade`, the script looks into the project's build output folder and copies the newest JAR into your mods folder if it's new. You don't have to copy anything by hand after a build.
+
+The script never builds anything itself. You still run your build as usual (e.g. `gradlew build`); the script only picks up the result.
+
+### Linking a project
+
+```
+python Mcmods.py <profile> add_own <name> <build-folder> [pattern ...]
+```
+
+- **`<name>`** is a label of your choice, e.g. `MyMod`. Put it in quotes if it contains spaces (`"My Mod"`). You use it later for `upgrade`, `clear` and `remove_own`; upper/lower case doesn't matter.
+- **`<build-folder>`** is the folder where your build tool puts the finished JAR. It's not the project folder itself:
+
+  | Build tool | Build folder |
+  |---|---|
+  | Gradle (Fabric Loom, NeoForge, Forge, Quilt …) | `<project>/build/libs` |
+  | Maven | `<project>/target` |
+
+  For a multi-module project (e.g. separate `fabric/` and `neoforge/` subprojects), use the subproject that matches your loader, e.g. `<project>/fabric/build/libs`.
+
+  Give the full path, in quotes if it contains spaces:
+  ```
+  python Mcmods.py main add_own MyMod "C:\Users\me\Projects\my-mod\build\libs"
+  python Mcmods.py main add_own MyMod ~/projects/my-mod/build/libs
+  ```
+  A relative path also works; it's converted to a full one when you add the mod, so it stays valid wherever you run the script from later.
+
+`add_own` shows which JAR it would take right now and offers to copy it immediately (Enter = yes). If the folder doesn't exist yet or has no matching JAR (e.g. you haven't built yet), the mod is still registered. `upgrade` then reports the problem until the build is there.
+
+### Which JAR gets picked
+
+- Only `.jar` files are considered. Gradle's side files (`-sources.jar`, `-javadoc.jar`, `-dev.jar`, `-dev-shadow.jar`) are always ignored.
+- From the rest, the **most recently built** one wins, judged by the file's modification time and not the version number in its name. That way you get whatever you built last, even if you went back to an older version to test something.
+- If you rebuild without changing the version, the filename stays the same but the file is newer. That's detected too, and the newer build is copied over the old copy.
+
+Build folders tend to collect old builds, and sometimes several variants or even several mods (e.g. after a rename). **Patterns** let you narrow down which files count. Patterns are optional; without any, every JAR in the folder is a candidate.
+
+- `*` matches anything and `?` matches one character. Case doesn't matter.
+- A pattern that starts with `!` *excludes* matching files.
+- Several patterns can be given, separated by spaces. A file must match at least one normal pattern and none of the `!` patterns.
+- **Always put patterns in quotes.** Some shells expand `*` themselves before the script sees it.
+
+```
+# only "mymod-..." JARs, e.g. when an old, renamed mod's builds are in the same folder
+python Mcmods.py main add_own MyMod "C:\...\my-mod\build\libs" "mymod-*.jar"
+
+# same, but never the "_AP" variant builds
+python Mcmods.py main add_own MyMod "C:\...\my-mod\build\libs" "mymod-*.jar" "!*_AP*"
+```
+
+### What `upgrade` does
+
+Own mods are checked on every plain `upgrade`, without asking Modrinth anything. `upgrade <name>` checks just that one. Each own mod ends up in one of these states, listed in an **Own mods** block of the upgrade summary:
+
+| Summary | Meaning |
+|---|---|
+| ⬆ `old.jar → new.jar` | A newer build was found: copied into the mods folder, and the old copy deleted |
+| ⬆ rebuilt under the same filename | Same filename, newer build: copied over the old copy |
+| 🔁 copied again | The copy in the mods folder had gone missing: the same build was copied again (the same missing-file check as for every other entry) |
+| Up to date | The mods folder already has the newest build |
+| ✗ build folder not found / no matching .jar | Nothing to copy: the copy already in the mods folder (if any) is left alone |
+
+The build folder itself is never changed: files are only *copied* out of it, never moved or deleted.
+
+### Changing, clearing and removing
+
+- **Point it to a different folder or change the patterns** by running `add_own` again with the same name. The entry is updated instead of duplicated, and the next `upgrade` copies from the new location. Give the patterns again, since they're replaced, not added to. This is what you do after a Minecraft version switch if your project builds the new version into a different folder or branch. The script can't tell which Minecraft version a JAR is for, so it's up to you to point it to the right build.
+- **`list`** shows every own mod with its current copy and build folder, and points out a newer build that's waiting or a missing folder.
+- **`clear <name>`** deletes the copy in the mods folder; `clear mods` and `clear all` include own mods. The next `upgrade` copies them again.
+- **`remove_own <name>`** unregisters the mod and deletes its copy in the mods folder. The build folder is untouched.
+- `scan` skips the copies, since they're already registered. Own mods have no freeze/unload/legacy/choose flags; those are for Modrinth entries.
+
 ---
 
 ## Datapacks
@@ -309,6 +387,25 @@ This updates your config and immediately runs `upgrade` to download versions for
 > **Important:** Mods that don't have a release for the new version yet will have their JAR file **deleted** and be marked **PENDING**. They will be re-downloaded automatically on the next `upgrade` once the mod author releases a compatible version. Resource packs and shader packs are treated differently — their files are kept and marked **OUTDATED** instead of being deleted.
 >
 > If you want a mod to fall back to an older working version instead of being deleted, set up a legacy fallback before switching (see [Legacy Fallback](#legacy-fallback-for-mods) below).
+
+### When a New Minecraft Version Has Just Dropped
+
+Many authors publish builds tagged with a release candidate (e.g. `26.4-rc-2`) that work on the final release, and only add the real `26.4` tag days later. The usual routine:
+
+1. **Probe the RC builds for everything at once.** `legacy_on_global_rc` asks Modrinth which release candidates of the new version exist, and sets all of them as the global legacy list, highest RC first:
+   ```
+   python Mcmods.py <profile> legacy_on_global_rc 26.4
+   python Mcmods.py <profile> set-version 26.4
+   ```
+   Since the profile isn't on 26.4 yet, the first command only sets the list, and `set-version` then does the upgrade with it. Doing it in this order matters: an upgrade on the *old* version with the new RC list would fetch 26.4 RC builds for any mod that lacks an old-version release. If the profile is already on the new version, leave out the version (`legacy_on_global_rc`) and it upgrades right away. Add `--pre` to also include the pre-releases, after the RCs. If a newer RC comes out later, just run it again; it replaces the list.
+
+   You can also type the list yourself with `legacy_on_global` (Modrinth names them `26.4-rc-2`, or `1.21.4-rc2` for the older numbering), but run that only *after* `set-version`, for the reason above.
+
+   The real `26.4` release is always tried first; the RC tags only come into play for entries that don't have one yet. Those show as **LEGACY:26.4-rc-2** and switch to the real release on their own once it appears.
+2. **Use your own JAR for mods that have no build at all** — drop the file in and mark it with `link_patch` or `patch_on` (see [Patched Files](#patched-files-using-your-own-jar-until-the-author-updates)). It's kept until Modrinth has a release, then replaced automatically.
+3. **Remove the RC list once things have settled:** `legacy_off_global`. Unlike per-entry lists, the global list is never cleared on its own, and `set-version` doesn't touch it either. If you leave it in place, the next version bump would still try the old `26.4-rc` builds as a fallback.
+
+Keep in mind that a configured fallback list changes what happens when *nothing* is found: the file is deleted and the entry goes PENDING (see the caveat under [Legacy Fallback](#legacy-fallback-for-mods)). A patched entry is exempt from this; it always keeps your file.
 
 ---
 
@@ -417,11 +514,13 @@ python Mcmods.py <profile> link_sp <slug> <filename>
 python Mcmods.py <profile> link_dp <slug> <filename>
 ```
 
-After linking, you can `freeze` the entry if you want to keep that exact file.
+After linking, you can `freeze` the entry if you want to keep that exact file — or, if it's your own stand-in for a version the author hasn't released yet, link it with `link_patch` instead (see [Patched Files](#patched-files-using-your-own-jar-until-the-author-updates)).
 
-### Patched Files (Your Own Band-Aid Until the Author Updates)
+---
 
-When a new Minecraft version drops and a mod's author takes a while to update, you can supply your own working file (e.g. a jar you patched or rebuilt yourself) and mark it **PATCHED**:
+## Patched Files (Using Your Own JAR Until the Author Updates)
+
+When a new Minecraft version drops and a mod's author takes a while to update, you can supply your own working file (e.g. a jar you patched or rebuilt yourself, or a build from the author's GitHub) and mark it **PATCHED**:
 
 ```
 python Mcmods.py <profile> link_patch <slug> <filename>
@@ -494,11 +593,13 @@ Instead of configuring `legacy_on` for every mod/pack by hand, you can set a pro
 ```
 python Mcmods.py <profile> legacy_on_global 26.3-rc-2 26.3-rc-1
 python Mcmods.py <profile> legacy_off_global
+
+python Mcmods.py <profile> legacy_on_global_rc [version] [--pre]   # fills the list with every RC Modrinth knows, highest first
 ```
 
 **The global list always takes priority over any per-entry list** — its versions are tried first, in the order given, before falling through to whatever that specific entry has configured. So if the global list is `26.3-rc-2, 26.3-rc-1` and a mod's own list is `1.20.1`, the effective try-order for that mod is `26.3-rc-2, 26.3-rc-1, 1.20.1` — the global candidates aren't a replacement for the entry's own list, they're tried first, on top of it.
 
-This is the intended way to handle the release-candidate scenario above across a whole profile: set it once right after a new MC version drops, and every currently-unavailable mod/pack automatically probes those RC tags without you touching each one individually. `list` shows the active global list at the top, above the per-category listings.
+This is the intended way to handle the release-candidate scenario above across a whole profile: set it once right after a new MC version drops, and every currently-unavailable mod/pack automatically probes those RC tags without you touching each one individually. `list` shows the active global list at the top, above the per-category listings. Remember to run `legacy_off_global` once things have settled — see [When a New Minecraft Version Has Just Dropped](#when-a-new-minecraft-version-has-just-dropped).
 
 ### Legacy Fallback for Resource Packs, Shader Packs, and Datapacks
 
@@ -533,12 +634,13 @@ Since legacy fallback can mean several extra Modrinth lookups per entry (one per
 | ❄ FROZEN | Skipped — you pinned this version |
 | 📦 UNLOADED | File lives in the depot, not the active folder — still gets checked/updated there |
 | ⚠ PENDING | Not available for your MC version yet — will retry next upgrade |
-| ⚠ LEGACY | Running on an older MC version as a fallback |
+| ⚠ LEGACY | Running a build for another MC version as a fallback — an older release or a release candidate (the label shows which) |
 | ⚠ OUTDATED | Resource/shader/data pack not available for your version — kept as-is |
 | 🩹 PATCHED | Your own band-aid file — kept while nothing is on Modrinth for your version, replaced (and flag cleared) once there is |
 | ✎ CHOOSE | You manually selected a version for this mod |
 | 🔔 UPDATED | Datapack changed in the depot — copy it into your world(s) manually |
 | 🔁 REDOWNLOADED | Same version as before, but the file was missing and got silently re-fetched — not a new release |
+| ⬆ (Own mods block) | A newer build of one of your [own mods](#own-mods-mods-you-build-yourself) was copied from its build folder |
 | ✗ | Something went wrong — error message shown next to it |
 
 A profile-wide banner also appears in `list` (and `upgrade` is blocked outright) when the whole profile is **SHELVED** — see [Shelving a Whole Profile](#shelving-a-whole-profile-parking-an-unused-install).
@@ -557,4 +659,4 @@ python Mcmods.py help
 
 - Each config file (`Mcmods_<profile>.json`) is just a text file. You can open it with Notepad to see what's tracked, but avoid editing it by hand unless you know what you're doing.
 - If you share this script with friends, each person runs `init` with a profile name of their choice to set up their own config pointing to their own Minecraft folders.
-- The script only uses Modrinth — mods from CurseForge or other sites need to be added as manual entries.
+- The script only uses Modrinth — mods from CurseForge or other sites need to be added as manual entries. Mods you build yourself can be linked as [own mods](#own-mods-mods-you-build-yourself) instead.

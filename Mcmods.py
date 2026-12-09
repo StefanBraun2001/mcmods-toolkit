@@ -3,7 +3,7 @@
 """
 Mcmods.py - Minecraft mod/resourcepack/shaderpack manager (Modrinth + manual)
 
-Version: R_1.8 (2026-09-15)
+Version: R_1.10 (2026-12-09)
 
 Single script for every game profile (Main, Side, a test install, ...). The
 profile is now the first CLI argument instead of being baked into the
@@ -71,6 +71,9 @@ Features:
     migrated automatically. Modrinth API calls are now throttled (a flat
     minimum delay plus a rolling per-minute cap) since legacy fallback can
     mean several extra lookups per entry.
+  - add_own / remove_own: mods you build yourself. Register a name plus the
+    project's build folder (e.g. build/libs); every 'upgrade' copies the most
+    recently built matching JAR from there into the mods folder if it's new.
 
 Usage:
   python Mcmods.py <profile> init
@@ -87,6 +90,9 @@ Usage:
   python Mcmods.py <profile> legacy_on <slug> <version1> [version2 ...]
   python Mcmods.py <profile> legacy_off <slug>
   python Mcmods.py <profile> link <slug> <filename>
+
+  python Mcmods.py <profile> add_own <name> <build-folder> [pattern ...]  # your own builds
+  python Mcmods.py <profile> remove_own <name>
 
   python Mcmods.py <profile> add_rp <slug> [slug2 ...]  # resource packs
   python Mcmods.py <profile> remove_rp <slug>
@@ -117,6 +123,7 @@ Usage:
 
   python Mcmods.py <profile> legacy_on_global <version1> [version2 ...]  # applies to everything, priority over per-entry lists
   python Mcmods.py <profile> legacy_off_global
+  python Mcmods.py <profile> legacy_on_global_rc [version] [--pre]  # fill the global list with Modrinth's known RCs
 
   python Mcmods.py <profile> freeze <slug|all>      # pin (keep file, skip updates)
   python Mcmods.py <profile> unfreeze <slug|all>
@@ -143,6 +150,8 @@ import json
 import os
 import sys
 import shutil
+import fnmatch
+import re
 import time
 import collections
 import urllib.request
@@ -158,8 +167,8 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-SCRIPT_VERSION      = "R_1.9.2"
-SCRIPT_VERSION_DATE = "2026-09-26"
+SCRIPT_VERSION      = "R_1.10"
+SCRIPT_VERSION_DATE = "2026-12-09"
 SCRIPT_DIR          = Path(__file__).parent
 
 CONFIG_FILE = None  # set in main() once the profile is known
@@ -1003,7 +1012,8 @@ def _scan_directory(config, label, key, manual_key, directory, extensions):
     manual_list = config.setdefault(manual_key, [])
 
     for i, filename in enumerate(files, 1):
-        if any(e["file"] == filename for e in manual_list) or any(e.get("file") == filename for e in entries):
+        if (any(e["file"] == filename for e in manual_list) or any(e.get("file") == filename for e in entries)
+                or any(e.get("file") == filename for e in config.get("own_mods", []))):
             print(f"  [{i}/{len(files)}] {filename}  — already registered.")
             skipped.append(filename)
             continue
@@ -1092,12 +1102,18 @@ def cmd_upgrade(config, target=None):
     mods_dir      = config["mods_dir"]
 
     only_key = None
+    own_only = None
     if target is not None:
         entry, only_key = _find_entry(config, target)
         if not entry:
-            print(f"No managed mod/pack with slug '{target}' found.")
-            sys.exit(1)
-        print(f"Upgrading only '{entry.get('name', target)}' — Minecraft {mc_version} ({loader})\n")
+            own_only = _own_find(config, target)
+            if not own_only:
+                print(f"No managed mod/pack with slug '{target}' (and no own mod with that name) found.")
+                sys.exit(1)
+            only_key = "own"
+            print(f"Upgrading only own mod '{own_only['name']}' from its build folder\n")
+        else:
+            print(f"Upgrading only '{entry.get('name', target)}' — Minecraft {mc_version} ({loader})\n")
     else:
         print(f"Upgrading for Minecraft {mc_version} ({loader})\n")
 
@@ -1251,6 +1267,16 @@ def cmd_upgrade(config, target=None):
     if dirty:
         save_config(config)
 
+    # ---- Own mods (copied from your build folders, no Modrinth) ----
+    own_results = []
+    if only_key in (None, "own"):
+        own_entries = [own_only] if own_only else config.get("own_mods", [])
+        if own_entries:
+            if only_key is None:
+                print("\n-- Own mods --")
+            own_results = _upgrade_own_mods(own_entries, mods_dir)
+            save_config(config)
+
     # ---- Resource packs ----
     if only_key in (None, "resourcepacks"):
         if only_key is None and config.get("resourcepacks"):
@@ -1315,6 +1341,8 @@ def cmd_upgrade(config, target=None):
                 print(f"  ✗  {name}: {msg}")
         if not (mods_updated or mods_redownloaded or mods_ok or mods_choose or mods_frozen or mods_unloaded or mods_pending or mods_legacy or mods_patched or mods_errors):
             print("  (none)")
+
+    _print_own_summary(own_results)
 
     _print_summary("Resource packs", rp_updated, rp_ok, rp_outdated, rp_errors, rp_frozen, rp_unloaded, mc_version, pending_label="OUTDATED — kept as-is", redownloaded=rp_redownloaded, legacy=rp_legacy)
     _print_summary("Shader packs",   sp_updated, sp_ok, sp_outdated, sp_errors, sp_frozen, sp_unloaded, mc_version, pending_label="OUTDATED — kept as-is", redownloaded=sp_redownloaded, legacy=sp_legacy)
@@ -1747,6 +1775,51 @@ def cmd_legacy_off_global(config):
     print("Global legacy fallback cleared.")
     print("Running upgrade to apply...")
     cmd_upgrade(config)
+
+
+def _known_rc_versions(mc_version, include_pre=False):
+    """Modrinth's game-version tags for mc_version's release candidates (and
+    optionally pre-releases after them), highest number first. Handles both
+    naming styles Modrinth uses: '26.4-rc-2' and the older '1.21.4-rc2'.
+    Sorted by the parsed number — the API's own order isn't reliable."""
+    tags = modrinth_get("/tag/game_version")
+    pat  = re.compile(rf"^{re.escape(mc_version)}-(rc|pre)-?(\d+)$", re.IGNORECASE)
+    rcs, pres = [], []
+    for t in tags:
+        m = pat.match(t.get("version", ""))
+        if m:
+            (rcs if m.group(1).lower() == "rc" else pres).append((int(m.group(2)), t["version"]))
+    found = [v for _, v in sorted(rcs, reverse=True)]
+    if include_pre:
+        found += [v for _, v in sorted(pres, reverse=True)]
+    return found
+
+
+def cmd_legacy_on_global_rc(config, args):
+    include_pre = "--pre" in args
+    rest        = [a for a in args if a != "--pre"]
+    target      = rest[0] if rest else config["mc_version"]
+    kinds       = "release candidates and pre-releases" if include_pre else "release candidates"
+    print(f"Asking Modrinth for known {kinds} of {target}...")
+    try:
+        found = _known_rc_versions(target, include_pre)
+    except Exception as e:
+        print(f"✗  Couldn't fetch the version list from Modrinth: {e}")
+        return
+    if not found:
+        print(f"Modrinth knows no {kinds} for {target} — global legacy list left unchanged.")
+        return
+    if target != config["mc_version"]:
+        # Don't upgrade yet: on the current version these candidates would be
+        # tried for every mod/pack that lacks a current release, pulling in
+        # builds for a Minecraft version you aren't on.
+        config["global_legacy_versions"] = found
+        save_config(config)
+        print(f"Global legacy fallback set: {', '.join(found)} (in that order).")
+        print(f"This profile is still on {config['mc_version']}, so no upgrade was run. "
+              f"Next: 'set-version {target}'.")
+        return
+    cmd_legacy_on_global(config, found)
 
 
 # ---------------------------------------------------------------------------
@@ -2207,6 +2280,192 @@ def cmd_patch_off(config, slug):
 
 
 # ---------------------------------------------------------------------------
+# Own mods — JARs you build yourself (e.g. a Gradle project's build/libs
+# folder). No Modrinth involved: on every 'upgrade' the most recently built
+# matching JAR in that folder is copied into the mods folder if it isn't
+# there yet, or if it's a newer build than the copy that is. Filename
+# patterns pick the right JARs when the folder holds more than one mod or
+# variant; Gradle's -sources/-javadoc/-dev side artifacts are always ignored.
+# ---------------------------------------------------------------------------
+
+_OWN_DEST_LABEL    = "mods folder"
+_OWN_SKIP_SUFFIXES = ("-sources.jar", "-javadoc.jar", "-dev.jar", "-dev-shadow.jar")
+
+
+def _own_find(config, name):
+    name_l = name.lower()
+    return next((e for e in config.get("own_mods", []) if e["name"].lower() == name_l), None)
+
+
+def _own_patterns_label(entry):
+    pats = entry.get("patterns") or []
+    return f"  [patterns: {' '.join(pats)}]" if pats else ""
+
+
+def _own_newest(entry):
+    """Most recently built matching JAR in the entry's build folder.
+    Returns (Path, None), or (None, reason) if there's nothing to take."""
+    d = Path(entry["dir"])
+    if not d.is_dir():
+        return None, f"build folder not found: {d}"
+    pats    = entry.get("patterns") or []
+    include = [p.lower() for p in pats if not p.startswith("!")] or ["*.jar"]
+    exclude = [p[1:].lower() for p in pats if p.startswith("!")]
+    found = []
+    for p in d.iterdir():
+        n = p.name.lower()
+        if not p.is_file() or not n.endswith(".jar") or n.endswith(_OWN_SKIP_SUFFIXES):
+            continue
+        if not any(fnmatch.fnmatchcase(n, x) for x in include):
+            continue
+        if any(fnmatch.fnmatchcase(n, x) for x in exclude):
+            continue
+        found.append(p)
+    if not found:
+        return None, f"no matching .jar in {d}"
+    return max(found, key=lambda p: (p.stat().st_mtime, p.name)), None
+
+
+def _own_check(entry, dest_dir):
+    """Compare the newest build with the installed copy, without copying.
+    Returns (newest, state, error) — state is 'ok', 'updated' (different
+    file), 'rebuilt' (same filename, newer build), 'recopied' (same build,
+    but the copy is missing) or 'error'."""
+    newest, err = _own_newest(entry)
+    if err:
+        return None, "error", err
+    mtime      = newest.stat().st_mtime
+    cur        = entry.get("file")
+    present    = bool(cur) and (Path(dest_dir) / cur).exists()
+    same_build = (cur == newest.name and entry.get("source_mtime") is not None
+                  and abs(mtime - entry["source_mtime"]) < 1)
+    if same_build:
+        return newest, ("ok" if present else "recopied"), None
+    return newest, ("rebuilt" if cur == newest.name else "updated"), None
+
+
+def _own_sync(entry, dest_dir):
+    """Copy the newest build into dest_dir if needed. Returns (state, detail):
+    detail is (old_file, new_file) for a copy, the filename for 'ok', or the
+    error message."""
+    newest, state, err = _own_check(entry, dest_dir)
+    if state == "error":
+        return state, err
+    if state == "ok":
+        return state, entry["file"]
+    old = entry.get("file")
+    try:
+        Path(dest_dir).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(newest, Path(dest_dir) / newest.name)
+    except OSError as e:
+        return "error", f"copy failed: {e}"
+    if old and old != newest.name:
+        delete_file(dest_dir, old)
+    entry["file"]         = newest.name
+    entry["source_mtime"] = newest.stat().st_mtime
+    return state, (old, newest.name)
+
+
+def _upgrade_own_mods(entries, dest_dir):
+    results = []
+    for e in entries:
+        _status(f"Checking build folder of {e['name']}...")
+        state, detail = _own_sync(e, dest_dir)
+        if state in ("updated", "rebuilt", "recopied"):
+            _progress(f"  Copied {e['name']}  ({detail[1]})\n")
+        results.append((e, state, detail))
+    _status_clear()
+    return results
+
+
+def _print_own_summary(results):
+    if not results:
+        return
+    print("\nOwn mods (copied from your build folders):")
+    for e, state, detail in results:
+        name = e["name"]
+        if state == "updated":
+            print(f"  {green('⬆')}  {name}: {detail[0] or '(nothing yet)'}  →  {detail[1]}")
+        elif state == "rebuilt":
+            print(f"  {green('⬆')}  {name}: {detail[1]} — rebuilt under the same filename, newer build copied")
+        elif state == "recopied":
+            print(f"  🔁  {name}: {detail[1]} was missing from the {_OWN_DEST_LABEL} — copied again (same build)")
+        elif state == "error":
+            kept = f" — kept the installed copy {e['file']}" if e.get("file") else ""
+            print(f"  ✗  {name}: {detail}{kept}")
+    ok = [e["name"] for e, state, _ in results if state == "ok"]
+    if ok:
+        print(f"  Up to date ({len(ok)}):  {', '.join(ok)}")
+
+
+def _print_own_list(config, dest_dir):
+    own = config.get("own_mods", [])
+    if not own:
+        return
+    print("\n  Own mods (copied from your build folders on upgrade):")
+    for e in own:
+        newest, state, err = _own_check(e, dest_dir)
+        if state == "error":
+            note = "  " + yellow(f"⚠ {err}")
+        elif state in ("updated", "rebuilt"):
+            note = "  " + cyan(f"(newer build waiting: {newest.name} — run 'upgrade')")
+        elif state == "recopied":
+            note = "  " + yellow(f"(copy missing from the {_OWN_DEST_LABEL} — 'upgrade' copies it again)")
+        else:
+            note = ""
+        print(f"    {e['name']}  —  {e.get('file') or '(not copied yet)'}{note}")
+        print(f"        from {e['dir']}{_own_patterns_label(e)}")
+
+
+def _clear_own(config, entry):
+    if entry.get("file") and delete_file(config.get("mods_dir", ""), entry["file"]):
+        print(f"  Deleted own-mod copy: {entry['file']}")
+    entry["file"] = None
+
+
+def cmd_add_own(config, name, folder, patterns):
+    d = Path(folder).expanduser()
+    try:
+        d = d.resolve()
+    except OSError:
+        pass
+    entry = _own_find(config, name)
+    if entry:
+        entry["dir"]      = str(d)
+        entry["patterns"] = list(patterns)
+        print(f"Updated own mod '{entry['name']}' — build folder: {d}{_own_patterns_label(entry)}")
+    else:
+        entry = {"name": name, "dir": str(d), "patterns": list(patterns), "file": None}
+        config.setdefault("own_mods", []).append(entry)
+        print(f"Registered own mod '{name}' — build folder: {d}{_own_patterns_label(entry)}")
+    save_config(config)
+
+    newest, err = _own_newest(entry)
+    if err:
+        print(f"Note: {err}. 'upgrade' reports this until the folder has a matching build.")
+        return
+    built = time.strftime("%Y-%m-%d %H:%M", time.localtime(newest.stat().st_mtime))
+    print(f"Newest matching build right now: {newest.name} (built {built})")
+    if config.get("shelved"):
+        return
+    if _prompt_yn(f"Copy it into the {_OWN_DEST_LABEL} now?", default=True, indent=""):
+        print()
+        cmd_upgrade(config, entry["name"])
+
+
+def cmd_remove_own(config, name):
+    entry = _own_find(config, name)
+    if not entry:
+        print(f"No own mod named '{name}' found.")
+        return
+    if entry.get("file") and delete_file(config.get("mods_dir", ""), entry["file"]):
+        print(f"Deleted the copy in the {_OWN_DEST_LABEL}: {entry['file']} (your build folder is untouched)")
+    config["own_mods"].remove(entry)
+    save_config(config)
+    print(f"Removed own mod '{entry['name']}'.")
+
+
+# ---------------------------------------------------------------------------
 # Freeze / unfreeze (point 1): keep current file, skip updating
 # ---------------------------------------------------------------------------
 
@@ -2417,6 +2676,7 @@ def cmd_shelf(config):
 
     still_present = [e.get("name", e["slug"]) for key in _FREEZE_CATEGORIES
                      for e in config.get(key, []) if e.get("file")]
+    still_present += [e["name"] for e in config.get("own_mods", []) if e.get("file")]
     if still_present:
         n = len(still_present)
         print(f"{n} entr{'y' if n == 1 else 'ies'} still ha{'s' if n == 1 else 've'} a file on disk:")
@@ -2499,6 +2759,8 @@ def cmd_clear(config, target):
                 print("  (none)")
             for mod in config.get("mods", []):
                 _clear_mod(config, mod)
+            for own in config.get("own_mods", []):
+                _clear_own(config, own)
         if do_rp:
             print("Resource packs (quarantining):")
             if not config.get("resourcepacks"):
@@ -2518,12 +2780,19 @@ def cmd_clear(config, target):
             for pack in config.get("datapacks", []):
                 _clear_pack(config, pack, "datapacks_dir", False)
         save_config(config)
-        print("\nCleared. Run 'upgrade' to re-download non-frozen entries.")
+        print("\nCleared. Run 'upgrade' to re-download non-frozen entries (own mods are copied again from their build folders).")
         return
 
     # Single entry by slug.
     entry, key = _find_entry(config, target)
     if not entry:
+        own = _own_find(config, target)
+        if own:
+            print(f"Clearing own mod '{own['name']}':")
+            _clear_own(config, own)
+            save_config(config)
+            print("Done. 'upgrade' copies it again from its build folder.")
+            return
         print(f"No managed mod/pack with slug '{target}' found.")
         return
     print(f"Clearing '{entry.get('name', target)}':")
@@ -2600,6 +2869,8 @@ def cmd_list(config):
         print("\n  Manual mods:")
         for e in manual_mods:
             print(f"    {_manual_label(e)}")
+
+    _print_own_list(config, config.get("mods_dir", ""))
 
     # Resource packs
     print("\n=== Resource Packs ===")
@@ -2725,6 +2996,21 @@ Commands:
   legacy_off <slug>               Clear legacy mode, delete legacy file, re-upgrade to current
   link <slug> <filename>          Attach a manually downloaded file to a managed mod
 
+  --- Own mods (JARs you build yourself) ---
+  add_own <name> <build-folder> [pattern ...]
+                                  Register a mod you build yourself. <build-folder> is where
+                                  the finished JARs land (Gradle: <project>/build/libs).
+                                  Every 'upgrade' copies the most recently built matching JAR
+                                  into the mods folder if it's new, and deletes the old copy.
+                                  -sources/-javadoc/-dev JARs are always ignored. Patterns
+                                  (quote them) narrow the choice: 'mymod-*.jar' includes,
+                                  '!*_test*' excludes. Run it again with the same name to
+                                  change the folder or patterns (e.g. after a MC version
+                                  switch moved your build to another folder).
+  remove_own <name>               Unregister it and delete its copy in the mods folder
+                                  (the build folder is never touched)
+  upgrade <name>                  Copy just that own mod's newest build
+
   --- Resource packs ---
   add_rp <slug> [slug2 ...]       Add one or more resource packs by Modrinth slug
   remove_rp <slug>                Remove a resource pack (also deletes the file)
@@ -2768,6 +3054,12 @@ Commands:
                                   probing known release-candidate tags right after a new
                                   MC version drops, without touching every entry by hand.
   legacy_off_global               Clear the global fallback list
+  legacy_on_global_rc [version] [--pre]
+                                  Ask Modrinth which release candidates of <version> (default:
+                                  the profile's current one) exist and set them as the global
+                                  list, highest RC first. --pre appends the pre-releases after
+                                  them. If <version> isn't the profile's current version, only
+                                  the list is set (no upgrade) — run 'set-version' next.
 
   --- Patch mode (your own band-aid file, all categories) ---
   link_patch <slug> <filename>    Like 'link', but also marks it PATCHED: while Modrinth has
@@ -2905,14 +3197,14 @@ def _available_profiles():
 _ALL_COMMANDS = {
     "init", "scan", "upgrade", "upgrade_chooseall", "upgrade_masterchoose", "set-version", "config", "list",
     "add", "remove", "add-manual", "remove-manual", "update-manual", "legacy_on", "legacy_off", "choose", "unchoose",
-    "unchoose_all", "link",
+    "unchoose_all", "link", "add_own", "remove_own",
     "add_rp", "remove_rp", "add_manual_rp", "remove_manual_rp", "update_manual_rp", "link_rp",
     "legacy_on_rp", "legacy_off_rp",
     "add_sp", "remove_sp", "add_manual_sp", "remove_manual_sp", "update_manual_sp", "link_sp",
     "legacy_on_sp", "legacy_off_sp",
     "add_dp", "remove_dp", "add_manual_dp", "remove_manual_dp", "update_manual_dp", "link_dp",
     "legacy_on_dp", "legacy_off_dp",
-    "legacy_on_global", "legacy_off_global",
+    "legacy_on_global", "legacy_off_global", "legacy_on_global_rc",
     "link_patch", "link_patch_rp", "link_patch_sp", "link_patch_dp", "patch_on", "patch_off",
     "freeze", "unfreeze", "unload", "load", "clear",
     "shelf", "unshelf",
@@ -3045,6 +3337,12 @@ def main():
     elif cmd == "patch_off":
         if len(rest) < 1: print(f"Usage: python Mcmods.py {profile} patch_off <slug>"); sys.exit(1)
         cmd_patch_off(config, rest[0])
+    elif cmd == "add_own":
+        if len(rest) < 2: print(f"Usage: python Mcmods.py {profile} add_own <name> <build-folder> [pattern ...]"); sys.exit(1)
+        cmd_add_own(config, rest[0], rest[1], rest[2:])
+    elif cmd == "remove_own":
+        if len(rest) < 1: print(f"Usage: python Mcmods.py {profile} remove_own <name>"); sys.exit(1)
+        cmd_remove_own(config, rest[0])
 
     # Resource packs
     elif cmd == "add_rp":
@@ -3128,6 +3426,8 @@ def main():
         cmd_legacy_on_global(config, rest)
     elif cmd == "legacy_off_global":
         cmd_legacy_off_global(config)
+    elif cmd == "legacy_on_global_rc":
+        cmd_legacy_on_global_rc(config, rest)
 
     # Freeze / clear
     elif cmd == "freeze":
