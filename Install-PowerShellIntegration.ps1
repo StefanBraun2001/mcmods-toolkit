@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Version: R_1.5 (2026-08-03).
+    Version: R_1.11 (2026-12-10).
 
     Adds 'Minecraft', 'Minecraft_server', and (optionally) 'Minecraft_backup' helper
     functions to your PowerShell profile.
@@ -66,8 +66,8 @@ param(
     [switch]$SkipBackup
 )
 
-$InstallerVersion     = "R_1.5"
-$InstallerVersionDate = "2026-08-03"
+$InstallerVersion     = "R_1.11"
+$InstallerVersionDate = "2026-12-10"
 
 if ($PSVersionTable.PSVersion.Major -lt 7) {
     Write-Host "This installer requires PowerShell 7 or newer (you're running $($PSVersionTable.PSVersion))."
@@ -219,20 +219,21 @@ function Get-MCAvailableProfiles {
 }
 
 function Minecraft {
-    param(
-        [Parameter(Position = 0)]
-        [string]`$Command,
-
-        [Parameter(Position = 1, ValueFromRemainingArguments = `$true)]
-        [string[]]`$Rest
-    )
+    # Deliberately no param() block: PowerShell would try to bind -p, -pm and -wait itself.
+    # Comma lists (main,side) arrive as arrays and are flattened here.
+    `$all     = @(`$args | ForEach-Object { `$_ } | ForEach-Object { "`$_" })
+    `$words   = @(`$all | Where-Object { `$_ -notin "-wait", "--wait" })
+    `$Command = if (`$words.Count) { `$words[0] } else { `$null }
+    `$Rest    = @(`$words | Select-Object -Skip 1)
+    `$multi   = [bool](`$all | Where-Object { `$_ -in "-p", "--profiles", "-pm", "--all-profiles" })
 
     `$cfg     = Get-MCAutomationConfig
     `$default = `$cfg.DefaultProfile
 
     if (-not `$Command) {
         Write-Host "Usage: Minecraft <command> [args...]"
-        Write-Host "Examples: Minecraft upgrade | Minecraft add sodium | Minecraft list"
+        Write-Host "Examples: Minecraft upgrade | Minecraft upgrade sodium lithium | Minecraft list"
+        Write-Host "Options: -wait (preview, then ask) | -p main,side | -pm (all profiles)"
         Write-Host "Default profile: `$(if (`$default) { `$default } else { '(none)' })  (change with: Minecraft setdefault <profile>)"
         Write-Host "Run 'Minecraft help' to see the full command list from the script itself."
         return
@@ -261,6 +262,12 @@ function Minecraft {
         return
     }
 
+    # -p / -pm already say which profiles, so don't ask.
+    if (`$multi) {
+        python (Join-Path `$MCScriptFolder "Mcmods.py") @args
+        return
+    }
+
     `$promptText = if (`$default) { "Which profile? [default: `$default]" } else { "Which profile?" }
     `$choice = Read-Host `$promptText
     if (-not `$choice -and `$default) { `$choice = `$default }
@@ -280,24 +287,25 @@ function Minecraft {
         return
     }
 
-    python `$script `$choice `$Command @Rest
+    python `$script `$choice @args
 }
 
 function Minecraft_server {
-    param(
-        [Parameter(Position = 0)]
-        [string]`$Command,
-
-        [Parameter(Position = 1, ValueFromRemainingArguments = `$true)]
-        [string[]]`$Rest
-    )
+    # Deliberately no param() block: PowerShell would try to bind -p, -pm and -wait itself.
+    # Comma lists (main,side) arrive as arrays and are flattened here.
+    `$all     = @(`$args | ForEach-Object { `$_ } | ForEach-Object { "`$_" })
+    `$words   = @(`$all | Where-Object { `$_ -notin "-wait", "--wait" })
+    `$Command = if (`$words.Count) { `$words[0] } else { `$null }
+    `$Rest    = @(`$words | Select-Object -Skip 1)
+    `$multi   = [bool](`$all | Where-Object { `$_ -in "-p", "--profiles", "-pm", "--all-profiles" })
 
     `$cfg     = Get-MCAutomationConfig
     `$default = `$cfg.DefaultServerProfile
 
     if (-not `$Command) {
         Write-Host "Usage: Minecraft_server <command> [args...]"
-        Write-Host "Examples: Minecraft_server upgrade | Minecraft_server add lithium | Minecraft_server list"
+        Write-Host "Examples: Minecraft_server upgrade | Minecraft_server upgrade lithium | Minecraft_server list"
+        Write-Host "Options: -wait (preview, then ask) | -p name,name | -pm (all profiles)"
         Write-Host "Default server profile: `$(if (`$default) { `$default } else { '(none)' })  (change with: Minecraft_server setdefault <profile>)"
         Write-Host "Run 'Minecraft_server help' to see the full command list from the script itself."
         return
@@ -326,6 +334,12 @@ function Minecraft_server {
         return
     }
 
+    # -p / -pm already say which profiles, so don't ask.
+    if (`$multi) {
+        python (Join-Path `$MCScriptFolder "Mcmods_server.py") @args
+        return
+    }
+
     `$promptText = if (`$default) { "Which server profile? [default: `$default]" } else { "Which server profile?" }
     `$choice = Read-Host `$promptText
     if (-not `$choice -and `$default) { `$choice = `$default }
@@ -345,7 +359,7 @@ function Minecraft_server {
         return
     }
 
-    python `$script `$choice `$Command @Rest
+    python `$script `$choice @args
 }
 $MarkerEnd
 "@

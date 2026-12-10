@@ -3,7 +3,7 @@
 """
 Mcmods_server.py - Minecraft server mod/datapack manager (Modrinth)
 
-Version: R_1.10.1 (2026-12-09)
+Version: R_1.11 (2026-12-10)
 
 Multi-profile server variant of Mcmods_templatev2.py (each profile is one
 server's mod/datapack set). The profile is the first CLI argument, e.g.
@@ -32,7 +32,8 @@ recently built matching JAR from there into the download folder if it's new.
 Usage:
   python Mcmods_server.py <profile> init
   python Mcmods_server.py <profile> scan            # adopt files already in the folder
-  python Mcmods_server.py <profile> upgrade [slug]  # omit slug to upgrade everything
+  python Mcmods_server.py <profile> upgrade [slug ...] # omit slugs to upgrade everything
+  python Mcmods_server.py -p survival,creative upgrade -wait   # several profiles; preview, then ask
   python Mcmods_server.py <profile> set-version <version>
   python Mcmods_server.py <profile> config <preset>  # batch-add every slug from a preset file
 
@@ -83,6 +84,7 @@ A profile is deleted simply by deleting its Mcmods_server_<profile>.json file.
 
 import json
 import os
+import subprocess
 import sys
 import time
 import shutil
@@ -101,8 +103,8 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-SCRIPT_VERSION      = "R_1.10.1"
-SCRIPT_VERSION_DATE = "2026-12-09"
+SCRIPT_VERSION      = "R_1.11"
+SCRIPT_VERSION_DATE = "2026-12-10"
 SCRIPT_DIR          = Path(__file__).parent
 
 CONFIG_FILE    = None  # set in main() once the profile is known
@@ -197,6 +199,8 @@ def load_config():
 
 
 def save_config(config):
+    if DRY_RUN:
+        return
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
 
@@ -255,15 +259,22 @@ def _rate_limit_wait():
     _rate_limit_last_call = now
 
 
+_api_cache = {}   # url -> answer, so a preview and the real run see the same data
+
+
 def modrinth_get(path, params=None):
-    _rate_limit_wait()
     url = f"{MODRINTH_API}{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
+    if url in _api_cache:
+        return _api_cache[url]
+    _rate_limit_wait()
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode())
+            data = json.loads(resp.read().decode())
+        _api_cache[url] = data
+        return data
     finally:
         # Whatever status line was showing (this call's own, or a
         # 'Checking ...' one set by the caller before making it) is stale
@@ -326,16 +337,142 @@ def get_project_name(slug):
 # File helpers
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Preview mode (-wait) and the "is the game running?" check
+# ---------------------------------------------------------------------------
+
+WAIT            = False   # -wait: preview an upgrade first, then ask
+DRY_RUN         = False   # True while that preview runs: nothing is written
+IGNORE_RUNNING  = False   # the user chose [I] for this profile
+PLAN            = []      # file changes the preview would make
+
+
+def _dl_verb():
+    return "Would download" if DRY_RUN else "Downloading"
+
+
+def _dl_ok():
+    return "  (preview)" if DRY_RUN else "  OK"
+
+def _is_locked(path):
+    """True if another process holds a lock on this existing file."""
+    try:
+        with open(path, "r+b") as f:
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(f, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+
+
+def _running_reason(config):
+    """Why files shouldn't be touched right now (a message), or None.
+    A running server holds a lock on <world>/session.lock. Only applies when
+    the download folder is inside a server folder (or is one)."""
+    if IGNORE_RUNNING or not config.get("mods_dir"):
+        return None
+    mods = Path(config["mods_dir"]).resolve()
+    for root in (mods, mods.parent):
+        if not (root / "server.properties").is_file():
+            continue
+        for lock in root.glob("*/session.lock"):
+            if _is_locked(lock):
+                return f"A server is running in this folder: {root}"
+    return None
+
+
+def _guard(config):
+    """True to go on. While the game is running, asks [R]/[A]/[I]."""
+    global IGNORE_RUNNING
+    reason = _running_reason(config)
+    while reason:
+        print(yellow(f"⚠  {reason}"))
+        try:
+            ans = input("[R] check again   [A] abort   [I] ignore and try anyway: ").strip().lower()
+        except EOFError:
+            return False
+        if ans == "a":
+            return False
+        if ans == "i":
+            IGNORE_RUNNING = True
+            return True
+        if ans == "r":
+            reason = _running_reason(config)
+    return True
+
+
+def cmd_upgrade(config, targets=None, on_apply=None):
+    """upgrade - with a preview first for -wait or while the game is running.
+    on_apply runs right before anything is really changed."""
+    global DRY_RUN
+    if isinstance(targets, str):
+        targets = [targets]
+    reason = _running_reason(config)
+    if reason:
+        print(yellow(f"⚠  {reason}"))
+        print("Switching to -wait mode: preview first, nothing is changed yet.\n")
+    if not (WAIT or reason):
+        if on_apply:
+            on_apply()
+        _run_upgrade(config, targets)
+        return
+
+    snapshot = json.dumps(config)
+    PLAN.clear()
+    print(bold("=== PREVIEW - nothing is downloaded or changed yet ===\n"))
+    DRY_RUN = True
+    try:
+        _run_upgrade(config, targets)
+    finally:
+        DRY_RUN = False
+    config.clear()
+    config.update(json.loads(snapshot))
+    print()
+    if not PLAN:
+        print("Preview: nothing to download or replace.")
+        if on_apply:
+            on_apply()
+        return
+    print(bold("=== End of preview ==="))
+    if _running_reason(config):
+        go = _guard(config)
+    else:
+        try:
+            go = input("Apply these changes now? [y/N]: ").strip().lower() in ("y", "yes")
+        except EOFError:
+            go = False
+    if not go:
+        print("Aborted - nothing was changed.")
+        return
+    if on_apply:
+        on_apply()
+    print()
+    _run_upgrade(config, targets)
+
+
 def delete_file(directory, filename):
     if filename:
         p = Path(directory) / filename
         if p.exists():
-            p.unlink()
+            if DRY_RUN:
+                PLAN.append(("delete", str(p)))
+            else:
+                p.unlink()
             return True
     return False
 
 
 def download_file(url, dest_path):
+    if DRY_RUN:
+        PLAN.append(("download", str(dest_path)))
+        return
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=60) as resp, open(dest_path, "wb") as f:
         while chunk := resp.read(65536):
@@ -493,10 +630,10 @@ def _try_legacy_fallback(entry, entry_path_dir, candidates, loader, name, slug):
             delete_file(entry_path_dir, old_filename)
 
         dest = Path(entry_path_dir) / new_filename
-        _progress(f"  Downloading {name}  ({new_filename}, legacy {candidate}) ...")
+        _progress(f"  {_dl_verb()} {name}  ({new_filename}, legacy {candidate}) ...")
         try:
             download_file(primary["url"], dest)
-            print("  OK")
+            print(_dl_ok())
             entry["file"]                  = new_filename
             entry["pending"]               = False
             entry["legacy_active"]         = True
@@ -549,7 +686,7 @@ def _upgrade_entries(config, entries_key, dir_key, loader, mc_version, only_slug
 
     entries = config.get(entries_key, [])
     if only_slug is not None:
-        entries = [e for e in entries if e["slug"] == only_slug]
+        entries = [e for e in entries if e["slug"] in only_slug]
 
     for entry in entries:
         slug       = entry["slug"]
@@ -585,6 +722,8 @@ def _upgrade_entries(config, entries_key, dir_key, loader, mc_version, only_slug
                 vtype = versions[0].get("version_type", "?")
                 vnum  = versions[0].get("version_number", "?")
                 choose_details.append((name, green(f"manual selection — up to date ({vnum} [{vtype}])")))
+            elif result == "later":
+                choose_details.append((name, yellow("new version - you will be asked to pick one when applying")))
             elif result == "skipped":
                 choose_details.append((name, yellow(f"manual selection — skipped")))
             else:
@@ -622,10 +761,10 @@ def _upgrade_entries(config, entries_key, dir_key, loader, mc_version, only_slug
                 delete_file(entries_dir, old_filename)
 
             dest = Path(entries_dir) / new_filename
-            _progress(f"  Downloading {name}  ({new_filename}) ...")
+            _progress(f"  {_dl_verb()} {name}  ({new_filename}) ...")
             try:
                 download_file(primary["url"], dest)
-                print("  OK")
+                print(_dl_ok())
                 if entry.get("legacy_active"):
                     print(f"    Legacy mode cleared — now on current version.")
                 if was_patched:
@@ -914,61 +1053,95 @@ def cmd_scan(config):
         print("\nRun 'upgrade' to pull newer versions of everything now managed.")
 
 
-def cmd_upgrade(config, target=None):
+def _auto_legacy_off(config, errors):
+    """After a full upgrade: drop the global legacy list once nothing needs it.
+    Packs without any release don't count - they keep their file either way."""
+    old = config.get("global_legacy_versions")
+    # "waiting": the list was set for a version this profile hasn't switched to yet.
+    if not old or errors or config.get("global_legacy_waiting"):
+        return
+    mods = [m for m in config.get("mods", []) if not m.get("frozen")]
+    if not mods or any(m.get("pending") or m.get("legacy_active") or m.get("patched") for m in mods):
+        return
+    if any(e.get("legacy_active") and not e.get("frozen")
+           for key in ("resourcepacks", "shaderpacks", "datapacks") for e in config.get(key, [])):
+        return
+    config["global_legacy_versions"] = []
+    if DRY_RUN:
+        PLAN.append(("legacy-off", ""))
+    save_config(config)
+    verb = "would turn off" if DRY_RUN else "turned off"
+    print(f"\n{green('✓')}  Every mod has a {config['mc_version']} release - {verb} the global legacy list "
+          f"({', '.join(old)}).")
+
+
+def _run_upgrade(config, targets=None):
     mc_version = config["mc_version"]
     loader     = config["loader"]
 
-    only_key = None
-    own_only = None
-    if target is not None:
-        entry, only_key = _find_entry(config, target)
-        if not entry:
-            own_only = _own_find(config, target)
-            if not own_only:
-                print(f"No managed mod/datapack with slug '{target}' (and no own mod with that name) found.")
-                sys.exit(1)
-            only_key = "own"
-            print(f"Upgrading only own mod '{own_only['name']}' from its build folder\n")
-        else:
-            print(f"Upgrading only '{entry.get('name', target)}' — Minecraft {mc_version} ({loader})\n")
+    sel = None   # None = everything, else {category: slugs / own entries}
+    if targets:
+        sel, unknown, names = {}, [], []
+        for t in targets:
+            entry, key = _find_entry(config, t)
+            if entry:
+                sel.setdefault(key, []).append(entry["slug"])
+            else:
+                entry = _own_find(config, t)
+                if entry:
+                    sel.setdefault("own", []).append(entry)
+                else:
+                    unknown.append(t)
+                    continue
+            names.append(entry.get("name", t))
+        if unknown:
+            print(f"No managed entry with that slug (and no own mod with that name): {', '.join(unknown)}")
+            sys.exit(1)
+        print(f"Upgrading only {', '.join(names)} - Minecraft {mc_version} ({loader})\n")
     else:
         print(f"Upgrading for Minecraft {mc_version} ({loader})\n")
 
+    def want(key):
+        return sel is None or key in sel
+
+    chosen_slugs = sel or {}
+
     # Mods
-    if only_key in (None, "mods"):
+    if want("mods"):
         m_updated, m_ok, m_pending, m_legacy, m_errors, m_frozen, m_choose, m_redl, m_patched = _upgrade_entries(
             config, "mods", "mods_dir", loader, mc_version,
-            only_slug=(target if only_key == "mods" else None)
+            only_slug=chosen_slugs.get("mods")
         )
     else:
         m_updated = m_ok = m_pending = m_legacy = m_errors = m_frozen = m_choose = m_redl = m_patched = []
 
     # Own mods (copied from your build folders, no Modrinth)
     own_results = []
-    if only_key in (None, "own"):
-        own_entries = [own_only] if own_only else config.get("own_mods", [])
+    if want("own"):
+        own_entries = chosen_slugs.get("own") or config.get("own_mods", [])
         if own_entries:
-            if only_key is None:
+            if sel is None:
                 print("\n-- Own mods --")
+            _own_use_version(config)
             own_results = _upgrade_own_mods(own_entries, config.get("mods_dir", ""))
             save_config(config)
 
     # Datapacks
-    if only_key in (None, "datapacks"):
-        if only_key is None and config.get("datapacks"):
+    if want("datapacks"):
+        if sel is None and config.get("datapacks"):
             print("\n-- Datapacks --")
         dp_updated, dp_ok, dp_pending, dp_legacy, dp_errors, dp_frozen, dp_choose, dp_redl, dp_patched = _upgrade_entries(
             config, "datapacks", "mods_dir", DP_LOADER, mc_version,
-            only_slug=(target if only_key == "datapacks" else None)
+            only_slug=chosen_slugs.get("datapacks")
         )
     else:
         dp_updated = dp_ok = dp_pending = dp_legacy = dp_errors = dp_frozen = dp_choose = dp_redl = dp_patched = []
 
     # Summary
-    if only_key in (None, "mods"):
+    if want("mods"):
         _print_category_summary("Mods", m_updated, m_ok, m_pending, m_legacy, m_errors, m_frozen, mc_version, m_choose, m_redl, m_patched)
     _print_own_summary(own_results)
-    if only_key in (None, "datapacks"):
+    if want("datapacks"):
         _print_category_summary("Datapacks", dp_updated, dp_ok, dp_pending, dp_legacy, dp_errors, dp_frozen, mc_version, dp_choose, dp_redl, dp_patched)
 
     all_patched = m_patched + dp_patched
@@ -988,11 +1161,14 @@ def cmd_upgrade(config, target=None):
     if all_frozen:
         print(f"\n❄  Frozen ({len(all_frozen)}): {', '.join(all_frozen)}")
 
-    if target is None:
+    if sel is None:
         for label, key in [("Manual mods", "manual_mods"), ("Manual datapacks", "manual_datapacks")]:
             manual = config.get(key, [])
             if manual:
                 print(f"\n{label} (not managed): {', '.join(_manual_label(e) for e in manual)}")
+
+    if sel is None:
+        _auto_legacy_off(config, m_errors + dp_errors)
 
     print("\nDone.")
 
@@ -1084,10 +1260,10 @@ def cmd_upgrade_masterchoose(config):
                 delete_file(entries_dir, old_filename)
 
             dest = Path(entries_dir) / new_filename
-            _progress(f"  Downloading {name}  ({new_filename}) ...")
+            _progress(f"  {_dl_verb()} {name}  ({new_filename}) ...")
             try:
                 download_file(primary["url"], dest)
-                print("  OK")
+                print(_dl_ok())
                 entry["file"]              = new_filename
                 entry["pending"]           = False
                 entry["chosen_version_id"] = picked_id
@@ -1114,9 +1290,9 @@ def cmd_upgrade_masterchoose(config):
 def cmd_set_version(config, new_version):
     old = config["mc_version"]
     config["mc_version"] = new_version
-    save_config(config)
-    print(f"Version changed: {old}  →  {new_version}\n")
-    cmd_upgrade(config)
+    config.pop("global_legacy_waiting", None)
+    print(f"Version change: {old}  →  {new_version}\n")
+    cmd_upgrade(config, on_apply=lambda: save_config(config))
 
 
 # ---------------------------------------------------------------------------
@@ -1256,6 +1432,9 @@ def _upgrade_entry_with_choose(entry, versions, entries_dir, force_prompt=False)
             is_missing_refetch = True
         elif newest_id == entry.get("skipped_version_id"):
             return "skipped"
+        elif DRY_RUN:
+            PLAN.append(("choose", name))
+            return "later"
         else:
             chosen = _prompt_version_choice(name, versions, current_version_id=cur_id, current_filename=cur_file)
     else:
@@ -1276,10 +1455,10 @@ def _upgrade_entry_with_choose(entry, versions, entries_dir, force_prompt=False)
         delete_file(entries_dir, old_filename)
 
     dest = Path(entries_dir) / new_filename
-    _progress(f"  Downloading {name}  ({new_filename}) ...")
+    _progress(f"  {_dl_verb()} {name}  ({new_filename}) ...")
     try:
         download_file(primary["url"], dest)
-        print("  OK")
+        print(_dl_ok())
         entry["file"]              = new_filename
         entry["pending"]           = False
         entry["chosen_version_id"] = chosen["id"]
@@ -1451,6 +1630,7 @@ def cmd_legacy_off(config, slug):
 
 def cmd_legacy_on_global(config, legacy_versions):
     config["global_legacy_versions"] = legacy_versions
+    config.pop("global_legacy_waiting", None)
     save_config(config)
     print(f"Global legacy fallback set: {', '.join(legacy_versions)} (in that order) — "
           f"tried before any per-entry legacy list, for every mod/datapack that's unavailable "
@@ -1464,6 +1644,7 @@ def cmd_legacy_off_global(config):
         print("No global legacy fallback is set.")
         return
     config["global_legacy_versions"] = []
+    config.pop("global_legacy_waiting", None)
     save_config(config)
     print("Global legacy fallback cleared.")
     print("Running upgrade to apply...")
@@ -1507,6 +1688,7 @@ def cmd_legacy_on_global_rc(config, args):
         # tried for every mod/datapack that lacks a current release, pulling in
         # builds for a Minecraft version you aren't on.
         config["global_legacy_versions"] = found
+        config["global_legacy_waiting"] = True
         save_config(config)
         print(f"Global legacy fallback set: {', '.join(found)} (in that order).")
         print(f"This profile is still on {config['mc_version']}, so no upgrade was run. "
@@ -1734,13 +1916,50 @@ def _own_patterns_label(entry):
     return f"  [patterns: {' '.join(pats)}]" if pats else ""
 
 
+# "{mc}" in a build folder or pattern stands for the profile's Minecraft version.
+OWN_MC = ""
+
+
+def _own_use_version(config):
+    global OWN_MC
+    OWN_MC = config.get("mc_version", "")
+
+
+def _own_fill(text):
+    return text.replace("{mc}", OWN_MC)
+
+
+def _own_dir(entry):
+    return Path(_own_fill(entry["dir"]))
+
+
+def _own_template(path, mc_version):
+    """Turn folder names that equal the Minecraft version into {mc}."""
+    if not mc_version:
+        return str(path)
+    return str(Path(*["{mc}" if part == mc_version else part for part in Path(path).parts]))
+
+
+def _migrate_own_dirs(config):
+    """Existing own mods: let a folder named after the current version follow it."""
+    changed = False
+    for e in config.get("own_mods", []):
+        new = _own_template(e["dir"], config.get("mc_version", ""))
+        if new != e["dir"]:
+            e["dir"] = new
+            changed = True
+            print(f"Own mod '{e['name']}': its build folder now follows the Minecraft version ({new})")
+    if changed:
+        save_config(config)
+
+
 def _own_newest(entry):
     """Most recently built matching JAR in the entry's build folder.
     Returns (Path, None), or (None, reason) if there's nothing to take."""
-    d = Path(entry["dir"])
+    d = _own_dir(entry)
     if not d.is_dir():
         return None, f"build folder not found: {d}"
-    pats    = entry.get("patterns") or []
+    pats    = [_own_fill(p) for p in entry.get("patterns") or []]
     include = [p.lower() for p in pats if not p.startswith("!")] or ["*.jar"]
     exclude = [p[1:].lower() for p in pats if p.startswith("!")]
     found = []
@@ -1786,6 +2005,9 @@ def _own_sync(entry, dest_dir):
     if state == "ok":
         return state, entry["file"]
     old = entry.get("file")
+    if DRY_RUN:
+        PLAN.append(("copy", newest.name))
+        return state, (old, newest.name)
     try:
         Path(dest_dir).mkdir(parents=True, exist_ok=True)
         shutil.copy2(newest, Path(dest_dir) / newest.name)
@@ -1804,7 +2026,7 @@ def _upgrade_own_mods(entries, dest_dir):
         _status(f"Checking build folder of {e['name']}...")
         state, detail = _own_sync(e, dest_dir)
         if state in ("updated", "rebuilt", "recopied"):
-            _progress(f"  Copied {e['name']}  ({detail[1]})\n")
+            _progress(f"  {'Would copy' if DRY_RUN else 'Copied'} {e['name']}  ({detail[1]})\n")
         results.append((e, state, detail))
     _status_clear()
     return results
@@ -1831,6 +2053,7 @@ def _print_own_summary(results):
 
 
 def _print_own_list(config, dest_dir):
+    _own_use_version(config)
     own = config.get("own_mods", [])
     if not own:
         return
@@ -1839,7 +2062,7 @@ def _print_own_list(config, dest_dir):
         newest, state, err = _own_check(e, dest_dir)
         if state == "error":
             # The folder itself is printed on the "from" line below — keep this short.
-            short = "build folder not found" if not Path(e["dir"]).is_dir() else "no matching .jar in the build folder"
+            short = "build folder not found" if not _own_dir(e).is_dir() else "no matching .jar in the build folder"
             note = "  " + yellow(f"⚠ {short}")
         elif state in ("updated", "rebuilt"):
             note = "  " + cyan(f"(newer build waiting: {newest.name} — run 'upgrade')")
@@ -1848,7 +2071,7 @@ def _print_own_list(config, dest_dir):
         else:
             note = ""
         print(f"  {e['name']}  —  {e.get('file') or '(not copied yet)'}{note}")
-        print(f"      from {e['dir']}{_own_patterns_label(e)}")
+        print(f"      from {_own_dir(e)}{_own_patterns_label(e)}")
     print()
 
 
@@ -1859,11 +2082,13 @@ def _clear_own(config, entry):
 
 
 def cmd_add_own(config, name, folder, patterns):
+    _own_use_version(config)
     d = Path(folder).expanduser()
     try:
         d = d.resolve()
     except OSError:
         pass
+    d = _own_template(d, OWN_MC)
     entry = _own_find(config, name)
     if entry:
         entry["dir"]      = str(d)
@@ -2082,6 +2307,20 @@ script lives), so give each profile its own folder to keep servers isolated.
 A profile is created the first time you run its 'init', and deleted simply by
 deleting its Mcmods_server_<profile>.json file — there's no dedicated delete command.
 
+Options (put them anywhere on the line):
+  -p <name,name>                  Run the command on each of these profiles, in turn.
+                                  Replaces the profile name: Mcmods_server.py -p survival,creative upgrade
+  -pm                             The same for every profile.
+  -wait                           For commands that upgrade: look everything up and
+                                  show what would change, then ask before doing it.
+
+Several names can be given at once to upgrade, remove*, freeze, unfreeze,
+clear, choose, unchoose, legacy_off*, patch_on and patch_off.
+
+Commands that move or delete files check whether a server
+is using the profile's folders, and then ask: [R] check again, [A] abort,
+[I] ignore. An upgrade shows a preview first in that case.
+
 Commands:
   init                            Interactive setup — creates the config file, then
                                   offers to 'scan' the folder and to add extra slugs
@@ -2092,7 +2331,7 @@ Commands:
                                   (defaulting on .jar/.zip) and about freeze / choose /
                                   legacy. Already-registered files are left alone, so it's
                                   safe to re-run whenever you drop new files in by hand.
-  upgrade [slug]                  Download/update all mods and datapacks. With a slug,
+  upgrade [slug ...]              Download/update all mods and datapacks. With a slug,
                                   only that one mod/datapack is checked/upgraded (still
                                   respects its FROZEN/CHOOSE flags).
   set-version <version>           Change MC version and immediately run upgrade
@@ -2124,6 +2363,8 @@ Commands:
 
   --- Own mods (JARs you build yourself) ---
   add_own <name> <build-folder> [pattern ...]
+                                  {{mc}} in the folder or a pattern means the profile's
+                                  Minecraft version (see README_OwnMods.md)
                                   Register a mod you build yourself. <build-folder> is where
                                   the finished JARs land (Gradle: <project>/build/libs).
                                   Every 'upgrade' copies the most recently built matching JAR
@@ -2249,33 +2490,92 @@ _ALL_COMMANDS = {
 }
 
 
-def main():
-    global CONFIG_FILE
+def _parse_flags(args):
+    """Pull -wait, -p/--profiles and -pm out of the arguments.
+    Returns (profiles or None, remaining arguments)."""
+    global WAIT
+    profiles, rest, i = None, [], 0
+    while i < len(args):
+        a = args[i].lower()
+        if a in ("-wait", "--wait"):
+            WAIT = True
+        elif a in ("-pm", "--all-profiles"):
+            profiles = _available_profiles()
+        elif a in ("-p", "--profiles"):
+            profiles = profiles or []
+            while i + 1 < len(args) and args[i + 1] not in _ALL_COMMANDS and not args[i + 1].startswith("-"):
+                i += 1
+                profiles += [n for n in args[i].split(",") if n and n not in profiles]
+        else:
+            rest.append(args[i])
+        i += 1
+    return profiles, rest
 
-    args = sys.argv[1:]
+
+# Commands that can end in an upgrade, so -wait means something for them.
+_WAIT_CMDS = {"upgrade", "set-version", "legacy_on_global", "legacy_on_global_rc",
+              "add", "add_rp", "add_sp", "add_dp", "config", "add_own"}
+
+
+def main():
+    global IGNORE_RUNNING
+
+    profiles, args = _parse_flags(sys.argv[1:])
 
     if not args or args[0] in ("help", "--help", "-h"):
         print_help()
         return
 
-    profile = args[0]
+    if profiles is None:
+        if len(args) < 2:
+            profile = args[0]
+            if profile in _ALL_COMMANDS:
+                print(f"'{profile}' looks like a command, but the profile name has to come first.")
+                print(f"Usage: python Mcmods_server.py <profile> {profile} [args...]")
+                print(f"Example: python Mcmods_server.py survival {profile}")
+            else:
+                print(f"Usage: python Mcmods_server.py {profile} <command> [args...]")
+            print("Run 'python Mcmods_server.py help' for the full command list.")
+            sys.exit(1)
+        profiles, args = [args[0]], args[1:]
+        named = True
+    else:
+        named = False
 
-    if len(args) < 2:
-        if profile in _ALL_COMMANDS:
-            print(f"'{profile}' looks like a command, but the profile name has to come first.")
-            print(f"Usage: python Mcmods_server.py <profile> {profile} [args...]")
-            print(f"Example: python Mcmods_server.py survival {profile}")
-        else:
-            print(f"Usage: python Mcmods_server.py {profile} <command> [args...]")
-        print("Run 'python Mcmods_server.py help' for the full command list.")
-        sys.exit(1)
-
-    cmd  = args[1]
-    rest = args[2:]
-
+    cmd, rest = args[0], args[1:]
     if cmd in ("help", "--help", "-h"):
         print_help()
         return
+
+    if WAIT and cmd not in _WAIT_CMDS:
+        print(f"-wait only works with commands that upgrade, not with '{cmd}'.")
+        sys.exit(1)
+    if not named:
+        available = _available_profiles()
+        unknown = [p for p in profiles if p not in available]
+        if unknown or not profiles:
+            print(f"Unknown profile(s): {', '.join(unknown) or '(none given)'}")
+            print(f"Available profiles: {', '.join(available) or '(none)'}")
+            sys.exit(1)
+        if cmd == "init":
+            print("'init' creates one profile at a time: python Mcmods_server.py <profile> init")
+            sys.exit(1)
+
+    failed = False
+    for profile in profiles:
+        if len(profiles) > 1:
+            print(bold(f"\n===== Profile: {profile} ====="))
+        IGNORE_RUNNING = False
+        try:
+            _run_profile(profile, cmd, rest)
+        except SystemExit as e:
+            failed = failed or bool(e.code)
+    if failed:
+        sys.exit(1)
+
+
+def _run_profile(profile, cmd, rest):
+    global CONFIG_FILE
 
     CONFIG_FILE = SCRIPT_DIR / f"Mcmods_server_{profile}.json"
 
@@ -2294,9 +2594,47 @@ def main():
     config = load_config()
     _migrate_manual_entries(config)
     _migrate_legacy_fields(config)
+    _migrate_own_dirs(config)
 
-    if cmd == "upgrade":
-        cmd_upgrade(config, rest[0] if rest else None)
+    # These move or delete files straight away, so ask first if the game is running.
+    if cmd in {"upgrade_chooseall", "upgrade_masterchoose", "remove", "remove_own", "update-manual", "legacy_off", "link", "link_patch", "clear", "remove_dp", "update_manual_dp", "legacy_off_dp", "link_dp", "link_patch_dp"} and not _guard(config):
+        print("Aborted - nothing was changed.")
+        return
+
+    # These take several names at once; each one is handled in turn.
+    multi = {
+        "remove": cmd_remove,
+        "remove-manual": cmd_remove_manual,
+        "remove_own": cmd_remove_own,
+        "legacy_off": cmd_legacy_off,
+        "choose": cmd_choose,
+        "unchoose": cmd_unchoose,
+        "patch_on": cmd_patch_on,
+        "patch_off": cmd_patch_off,
+        "freeze": cmd_freeze,
+        "unfreeze": cmd_unfreeze,
+        "clear": cmd_clear,
+        "remove_dp": cmd_remove_dp,
+        "remove_manual_dp": cmd_remove_manual_dp,
+        "legacy_off_dp": cmd_legacy_off_dp,
+        "choose_dp": cmd_choose_dp,
+        "unchoose_dp": cmd_unchoose_dp,
+    }
+    if cmd in multi:
+        if not rest:
+            print(f"Usage: python Mcmods_server.py {profile} {cmd} <name> [name2 ...]")
+            sys.exit(1)
+        failed = False
+        for item in rest:
+            try:
+                multi[cmd](config, item)
+            except SystemExit as e:
+                failed = failed or bool(e.code)
+        if failed:
+            sys.exit(1)
+
+    elif cmd == "upgrade":
+        cmd_upgrade(config, rest or None)
     elif cmd == "upgrade_chooseall":
         cmd_upgrade_chooseall(config)
     elif cmd == "upgrade_masterchoose":
@@ -2316,24 +2654,15 @@ def main():
     elif cmd == "add":
         if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} add <slug> [slug2 ...]"); sys.exit(1)
         cmd_add(config, rest)
-    elif cmd == "remove":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} remove <slug>"); sys.exit(1)
-        cmd_remove(config, rest[0])
     elif cmd == "add-manual":
         if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} add-manual <filename> [name]"); sys.exit(1)
         cmd_add_manual(config, rest[0], rest[1] if len(rest) > 1 else None)
-    elif cmd == "remove-manual":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} remove-manual <name|filename>"); sys.exit(1)
-        cmd_remove_manual(config, rest[0])
     elif cmd == "update-manual":
         if len(rest) < 2: print(f"Usage: python Mcmods_server.py {profile} update-manual <name|filename> <new_filename>"); sys.exit(1)
         cmd_update_manual(config, rest[0], rest[1])
     elif cmd == "legacy_on":
         if len(rest) < 2: print(f"Usage: python Mcmods_server.py {profile} legacy_on <slug> <version1> [version2 ...]"); sys.exit(1)
         cmd_legacy_on(config, rest[0], rest[1:])
-    elif cmd == "legacy_off":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} legacy_off <slug>"); sys.exit(1)
-        cmd_legacy_off(config, rest[0])
     elif cmd == "legacy_on_global":
         if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} legacy_on_global <version1> [version2 ...]"); sys.exit(1)
         cmd_legacy_on_global(config, rest)
@@ -2347,71 +2676,32 @@ def main():
     elif cmd in ("link_patch", "link_patch_dp"):
         if len(rest) < 2: print(f"Usage: python Mcmods_server.py {profile} {cmd} <slug> <filename>"); sys.exit(1)
         (cmd_link if cmd == "link_patch" else cmd_link_dp)(config, rest[0], rest[1], patch=True)
-    elif cmd == "patch_on":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} patch_on <slug>"); sys.exit(1)
-        cmd_patch_on(config, rest[0])
-    elif cmd == "patch_off":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} patch_off <slug>"); sys.exit(1)
-        cmd_patch_off(config, rest[0])
-    elif cmd == "choose":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} choose <slug>"); sys.exit(1)
-        cmd_choose(config, rest[0])
-    elif cmd == "unchoose":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} unchoose <slug>"); sys.exit(1)
-        cmd_unchoose(config, rest[0])
     elif cmd == "unchoose_all":
         cmd_unchoose_all(config)
     elif cmd == "add_own":
         if len(rest) < 2: print(f"Usage: python Mcmods_server.py {profile} add_own <name> <build-folder> [pattern ...]"); sys.exit(1)
         cmd_add_own(config, rest[0], rest[1], rest[2:])
-    elif cmd == "remove_own":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} remove_own <name>"); sys.exit(1)
-        cmd_remove_own(config, rest[0])
 
     # Datapacks
     elif cmd == "add_dp":
         if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} add_dp <slug> [slug2 ...]"); sys.exit(1)
         cmd_add_dp(config, rest)
-    elif cmd == "remove_dp":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} remove_dp <slug>"); sys.exit(1)
-        cmd_remove_dp(config, rest[0])
     elif cmd == "add_manual_dp":
         if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} add_manual_dp <filename> [name]"); sys.exit(1)
         cmd_add_manual_dp(config, rest[0], rest[1] if len(rest) > 1 else None)
-    elif cmd == "remove_manual_dp":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} remove_manual_dp <name|filename>"); sys.exit(1)
-        cmd_remove_manual_dp(config, rest[0])
     elif cmd == "update_manual_dp":
         if len(rest) < 2: print(f"Usage: python Mcmods_server.py {profile} update_manual_dp <name|filename> <new_filename>"); sys.exit(1)
         cmd_update_manual_dp(config, rest[0], rest[1])
     elif cmd == "legacy_on_dp":
         if len(rest) < 2: print(f"Usage: python Mcmods_server.py {profile} legacy_on_dp <slug> <version1> [version2 ...]"); sys.exit(1)
         cmd_legacy_on_dp(config, rest[0], rest[1:])
-    elif cmd == "legacy_off_dp":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} legacy_off_dp <slug>"); sys.exit(1)
-        cmd_legacy_off_dp(config, rest[0])
     elif cmd == "link_dp":
         if len(rest) < 2: print(f"Usage: python Mcmods_server.py {profile} link_dp <slug> <filename>"); sys.exit(1)
         cmd_link_dp(config, rest[0], rest[1])
-    elif cmd == "choose_dp":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} choose_dp <slug>"); sys.exit(1)
-        cmd_choose_dp(config, rest[0])
-    elif cmd == "unchoose_dp":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} unchoose_dp <slug>"); sys.exit(1)
-        cmd_unchoose_dp(config, rest[0])
     elif cmd == "unchoose_all_dp":
         cmd_unchoose_all_dp(config)
 
     # Freeze / clear
-    elif cmd == "freeze":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} freeze <slug|all>"); sys.exit(1)
-        cmd_freeze(config, rest[0])
-    elif cmd == "unfreeze":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} unfreeze <slug|all>"); sys.exit(1)
-        cmd_unfreeze(config, rest[0])
-    elif cmd == "clear":
-        if len(rest) < 1: print(f"Usage: python Mcmods_server.py {profile} clear <slug|all|mods|dp>"); sys.exit(1)
-        cmd_clear(config, rest[0])
 
     else:
         print(f"Unknown command: '{cmd}'")
