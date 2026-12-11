@@ -3,7 +3,7 @@
 """
 Mcmods.py - Minecraft mod/resourcepack/shaderpack manager (Modrinth + manual)
 
-Version: R_1.11 (2026-12-10)
+Version: R_1.12 (2026-12-11)
 
 Single script for every game profile (Main, Side, a test install, ...). The
 profile is now the first CLI argument instead of being baked into the
@@ -74,6 +74,10 @@ Features:
   - add_own / remove_own: mods you build yourself. Register a name plus the
     project's build folder (e.g. build/libs); every 'upgrade' copies the most
     recently built matching JAR from there into the mods folder if it's new.
+  - condemn / uncondemn: your own fix for a version with a bug. The file is
+    used instead of that version; upgrade asks before installing anything
+    newer (install / condemn too / skip), quarantines your file on install
+    and asks the next time whether to delete it.
 
 Usage:
   python Mcmods.py <profile> init
@@ -91,6 +95,10 @@ Usage:
   python Mcmods.py <profile> legacy_on <slug> <version1> [version2 ...]
   python Mcmods.py <profile> legacy_off <slug>
   python Mcmods.py <profile> link <slug> <filename>
+
+  python Mcmods.py <profile> condemn <slug> <filename>  # your fixed file instead of a buggy version
+  python Mcmods.py <profile> condemn <slug>             # the version on trial is bad too: back to your file
+  python Mcmods.py <profile> uncondemn <slug>
 
   python Mcmods.py <profile> add_own <name> <build-folder> [pattern ...]  # your own builds
   python Mcmods.py <profile> remove_own <name>
@@ -169,8 +177,8 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-SCRIPT_VERSION      = "R_1.11"
-SCRIPT_VERSION_DATE = "2026-12-10"
+SCRIPT_VERSION      = "R_1.12"
+SCRIPT_VERSION_DATE = "2026-12-11"
 SCRIPT_DIR          = Path(__file__).parent
 
 CONFIG_FILE = None  # set in main() once the profile is known
@@ -895,7 +903,8 @@ def _try_legacy_fallback(entry, entry_path_dir, candidates, loader, name, slug, 
 # Generic upgrade logic for resource packs and shader packs
 # ---------------------------------------------------------------------------
 
-def upgrade_pack_category(config, category_key, dir_key, loader, keep_outdated=True, only_slug=None):
+def upgrade_pack_category(config, category_key, dir_key, loader, keep_outdated=True, only_slug=None,
+                          condemned=None):
     """
     Upgrade one category of packs (resourcepacks, shaderpacks, or datapacks).
     keep_outdated=True: if no new version found and no legacy fallback is set,
@@ -946,6 +955,20 @@ def upgrade_pack_category(config, category_key, dir_key, loader, keep_outdated=T
             continue
 
         _status(f"Checking {name} on Modrinth...")
+        if pack.get("condemned"):
+            versions, error = get_all_versions(slug, mc_version, loader)
+            state, text = _upgrade_condemned(config, pack, category_key, versions, error)
+            if condemned is not None:
+                condemned.append((name, state, text))
+            dirty = True
+            if state != "lifted":
+                if state == "updated":
+                    updated.append(name)
+                elif state == "redownloaded":
+                    redownloaded.append(name)
+                elif state == "error":
+                    errors.append((name, text))
+                continue
         version_info, error = get_latest_version(slug, mc_version, loader)
 
         if error == "not_available" or (error and "not_available" in error):
@@ -1214,6 +1237,10 @@ def _scan_directory(config, label, key, manual_key, directory, extensions):
             continue
 
         existing = next((e for e in entries if e["slug"] == slug), None)
+        if existing and existing.get("condemned"):
+            print(f"      '{slug}' is condemned - left alone ('condemn {slug} <filename>' changes its file).")
+            skipped.append(filename)
+            continue
         if existing:
             existing["file"]    = filename
             existing["pending"] = False
@@ -1266,7 +1293,8 @@ def _auto_legacy_off(config, errors):
     if not old or errors or config.get("global_legacy_waiting"):
         return
     mods = [m for m in config.get("mods", []) if not m.get("frozen")]
-    if not mods or any(m.get("pending") or m.get("legacy_active") or m.get("patched") for m in mods):
+    if not mods or any(m.get("pending") or m.get("legacy_active") or m.get("patched")
+                       or m.get("condemned", {}).get("no_release") for m in mods):
         return
     if any(e.get("legacy_active") and not e.get("frozen")
            for key in ("resourcepacks", "shaderpacks", "datapacks") for e in config.get(key, [])):
@@ -1324,6 +1352,7 @@ def _run_upgrade(config, targets=None):
     mods_skipped  = []   # name — choose-flagged but no new version to prompt
     mods_redownloaded = []   # name — same version, file was missing, silently refetched
     mods_patched  = []   # (name, "kept"|"missing"|"replaced", filename)
+    condemned     = []   # (name, state, text), all categories
     dirty         = False
 
     mods_to_process = config.get("mods", [])
@@ -1346,6 +1375,19 @@ def _run_upgrade(config, targets=None):
         _status(f"Checking {name} on Modrinth...")
         versions, error = get_all_versions(slug, mc_version, loader)
         is_not_available = error == "not_available" or (error and "not_available" in error)
+
+        if mod.get("condemned"):
+            state, text = _upgrade_condemned(config, mod, "mods", versions, error)
+            condemned.append((name, state, text))
+            dirty = True
+            if state != "lifted":
+                if state == "updated":
+                    mods_updated.append(name)
+                elif state == "redownloaded":
+                    mods_redownloaded.append(name)
+                elif state == "error":
+                    mods_errors.append((name, text))
+                continue
 
         if mod.get("choose") and versions and not is_not_available:
             patched_file = mod.get("file") if mod.get("patched") else None
@@ -1482,7 +1524,7 @@ def _run_upgrade(config, targets=None):
             print("\n-- Resource packs --")
         rp_updated, rp_ok, rp_outdated, rp_errors, rp_frozen, rp_unloaded, rp_redownloaded, rp_legacy, rp_patched = upgrade_pack_category(
             config, "resourcepacks", "resourcepacks_dir", "minecraft", keep_outdated=True,
-            only_slug=chosen_slugs.get("resourcepacks")
+            only_slug=chosen_slugs.get("resourcepacks"), condemned=condemned
         )
     else:
         rp_updated = rp_ok = rp_outdated = rp_errors = rp_frozen = rp_unloaded = rp_redownloaded = rp_legacy = rp_patched = []
@@ -1493,7 +1535,7 @@ def _run_upgrade(config, targets=None):
             print("\n-- Shader packs --")
         sp_updated, sp_ok, sp_outdated, sp_errors, sp_frozen, sp_unloaded, sp_redownloaded, sp_legacy, sp_patched = upgrade_pack_category(
             config, "shaderpacks", "shaderpacks_dir", shader_loader, keep_outdated=True,
-            only_slug=chosen_slugs.get("shaderpacks")
+            only_slug=chosen_slugs.get("shaderpacks"), condemned=condemned
         )
     else:
         sp_updated = sp_ok = sp_outdated = sp_errors = sp_frozen = sp_unloaded = sp_redownloaded = sp_legacy = sp_patched = []
@@ -1504,7 +1546,7 @@ def _run_upgrade(config, targets=None):
             print("\n-- Datapacks --")
         dp_updated, dp_ok, dp_outdated, dp_errors, dp_frozen, dp_unloaded, dp_redownloaded, dp_legacy, dp_patched = upgrade_pack_category(
             config, "datapacks", "datapacks_dir", "datapack", keep_outdated=True,
-            only_slug=chosen_slugs.get("datapacks")
+            only_slug=chosen_slugs.get("datapacks"), condemned=condemned
         )
     else:
         dp_updated = dp_ok = dp_outdated = dp_errors = dp_frozen = dp_unloaded = dp_redownloaded = dp_legacy = dp_patched = []
@@ -1538,7 +1580,7 @@ def _run_upgrade(config, targets=None):
         for name, msg in mods_errors:
             if not any(name == c[0] and "error" in c[1] for c in mods_choose):
                 print(f"  ✗  {name}: {msg}")
-        if not (mods_updated or mods_redownloaded or mods_ok or mods_choose or mods_frozen or mods_unloaded or mods_pending or mods_legacy or mods_patched or mods_errors):
+        if not (mods_updated or mods_redownloaded or mods_ok or mods_choose or mods_frozen or mods_unloaded or mods_pending or mods_legacy or mods_patched or mods_errors or condemned):
             print("  (none)")
 
     _print_own_summary(own_results)
@@ -1589,6 +1631,8 @@ def _run_upgrade(config, targets=None):
                 print(f"  {green('✓')}  {name}: official {mc_version} release installed — replaced your patched file "
                       f"{fname}, patch flag cleared")
 
+    _print_condemned(condemned)
+
     # Overall frozen / unloaded reminders
     all_frozen = mods_frozen + rp_frozen + sp_frozen + dp_frozen
     if all_frozen:
@@ -1633,7 +1677,7 @@ def cmd_upgrade_chooseall(config):
     loader     = config["loader"]
     mods_dir   = config["mods_dir"]
 
-    choose_mods = [m for m in config.get("mods", []) if m.get("choose") and not m.get("frozen")]
+    choose_mods = [m for m in config.get("mods", []) if m.get("choose") and not m.get("frozen") and not m.get("condemned")]
     if not choose_mods:
         print("No choose-flagged (and unfrozen) mods found. Use 'choose <slug>' to flag a mod.")
         return
@@ -1862,6 +1906,7 @@ def cmd_remove(config, slug):
         print(f"No managed mod with slug '{slug}' found.")
         return
     name = mod.get("name", slug)
+    _condemn_before_remove(config, mod, "mods")
     if mod.get("file"):
         if delete_file(entry_dir(config, mod, "mods_dir"), mod["file"]):
             print(f"Deleted file: {mod['file']}")
@@ -2077,7 +2122,7 @@ def cmd_upgrade_masterchoose(config):
     """
     mc_version = config["mc_version"]
     loader     = config["loader"]
-    mods       = [m for m in config.get("mods", []) if not m.get("frozen")]
+    mods       = [m for m in config.get("mods", []) if not m.get("frozen") and not m.get("condemned")]
 
     if not mods:
         print("No (unfrozen) mods found.")
@@ -2277,6 +2322,7 @@ def cmd_remove_rp(config, slug):
         print(f"No managed resource pack with slug '{slug}' found.")
         return
     name = pack.get("name", slug)
+    _condemn_before_remove(config, pack, "resourcepacks")
     if pack.get("file"):
         if delete_file(entry_dir(config, pack, "resourcepacks_dir"), pack["file"]):
             print(f"Deleted file: {pack['file']}")
@@ -2317,6 +2363,7 @@ def cmd_remove_sp(config, slug):
         return
     name   = pack.get("name", slug)
     sp_dir = entry_dir(config, pack, "shaderpacks_dir")
+    _condemn_before_remove(config, pack, "shaderpacks")
     if pack.get("file"):
         if delete_file(sp_dir, pack["file"]):
             print(f"Deleted file: {pack['file']}")
@@ -2369,6 +2416,7 @@ def cmd_remove_dp(config, slug):
         print(f"No managed datapack with slug '{slug}' found.")
         return
     name = pack.get("name", slug)
+    _condemn_before_remove(config, pack, "datapacks")
     if pack.get("file"):
         if delete_file(entry_dir(config, pack, "datapacks_dir"), pack["file"]):
             print(f"Deleted depot file: {pack['file']}")
@@ -2397,6 +2445,10 @@ def _cmd_link(config, category_key, dir_key, label, slug, filename, patch=False)
     entry = next((e for e in config.get(category_key, []) if e["slug"] == slug), None)
     if not entry:
         print(f"No managed {label} with slug '{slug}' found. Add it first.")
+        return
+    if entry.get("condemned"):
+        print(f"'{entry.get('name', slug)}' is condemned - use 'condemn {slug} <filename>' "
+              f"or 'uncondemn {slug}' first.")
         return
     d = get_datapack_depot_dir(config) if dir_key == "datapacks_dir" else config.get(dir_key, "")
     if d and not (Path(d) / filename).exists():
@@ -2461,6 +2513,9 @@ def cmd_patch_on(config, slug):
         print(f"No managed mod/pack with slug '{slug}' found.")
         return
     name = entry.get("name", slug)
+    if entry.get("condemned"):
+        print(f"'{name}' is condemned, which already keeps your file - 'uncondemn' it first.")
+        return
     if not entry.get("file"):
         print(f"'{name}' has no file linked — use 'link_patch' (or link_patch_rp/_sp/_dp) to attach one.")
         return
@@ -2485,6 +2540,376 @@ def cmd_patch_off(config, slug):
     save_config(config)
     print(f"Patch flag cleared for '{name}'. The file stays for now; the next 'upgrade' treats it normally")
     print("(if nothing is available for the current version, that means pending/legacy/outdated as usual).")
+
+
+# ---------------------------------------------------------------------------
+# Condemn: your own fixed file stands in for a Modrinth version with a bug.
+# Stored on the entry as
+#   "condemned": {"file": your file, "versions": [condemned Modrinth ids],
+#                 "quarantined": its path while a newer version is on trial,
+#                 "trial": that version's id, "parked": True after 'clear'}
+# Takes precedence over choose, patch and legacy; 'freeze' still wins.
+# ---------------------------------------------------------------------------
+
+def _condemn_dir(config, entry, key):
+    return entry_dir(config, entry, f"{key}_dir")
+
+
+def _condemn_loader(config, key):
+    return {"mods": config["loader"], "resourcepacks": "minecraft",
+            "shaderpacks": config.get("shader_loader", "iris"), "datapacks": "datapack"}[key]
+
+
+def _condemn_quarantine(config):
+    return get_quarantine_dir(config)
+
+
+def _follow_config(directory, old, new):
+    """A shader pack's .txt settings follow the file that replaces it."""
+    if old != new and not (Path(directory) / (new + ".txt")).exists():
+        rename_shader_config(directory, old, new)
+
+
+def _version_label(v):
+    return f"{v.get('version_number', '?')} [{v.get('version_type', '?')}]"
+
+
+def _primary_file(version):
+    files = version.get("files", [])
+    return next((f for f in files if f.get("primary")), files[0] if files else None)
+
+
+def _ask(prompt):
+    try:
+        return input(prompt).strip().lower()
+    except EOFError:
+        print()
+        return ""
+
+
+def _download_to(url, directory, filename):
+    """Download through a .part file, so a failed download leaves nothing behind."""
+    dest = Path(directory) / filename
+    if DRY_RUN:
+        download_file(url, dest)
+        return
+    part = Path(directory) / (filename + ".part")
+    try:
+        download_file(url, part)
+        os.replace(part, dest)
+    finally:
+        if part.exists():
+            part.unlink()
+
+
+def _quarantine_patch(config, entry, directory):
+    """Move your condemned file into quarantine and remember where it went."""
+    c = entry["condemned"]
+    dest = quarantine_file(_condemn_quarantine(config), Path(directory) / c["file"])
+    if dest:
+        c["quarantined"] = str(Path(dest).resolve())
+        print(f"    Quarantined your file: {c['file']}  →  {dest}")
+    return dest
+
+
+def _restore_patch(entry, directory):
+    """Put the quarantined file back and remove the version that was on trial.
+    False (and nothing changed) if the quarantined file is gone."""
+    c = entry["condemned"]
+    if not c.get("quarantined") or not Path(c["quarantined"]).is_file():
+        return False
+    current = entry.get("file")
+    if current:
+        _follow_config(directory, current, c["file"])
+        delete_file(directory, current)
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    dest = Path(directory) / c["file"]
+    if dest.exists():
+        print(f"    '{c['file']}' is already there again; the quarantined copy stays in quarantine.")
+    else:
+        shutil.move(c["quarantined"], str(dest))
+    entry["file"]    = c["file"]
+    entry["pending"] = False
+    if "outdated" in entry:
+        entry["outdated"] = False
+    for k in ("quarantined", "trial", "parked"):
+        c.pop(k, None)
+    return True
+
+
+def _upgrade_condemned(config, entry, key, versions, error):
+    """The upgrade step for a condemned entry. Returns (state, text).
+    "lifted": the condemn is gone, the entry goes on to upgrade normally.
+    "updated" / "redownloaded" / "error" also show up in the usual summary lines."""
+    c         = entry["condemned"]
+    name      = entry.get("name", entry["slug"])
+    directory = _condemn_dir(config, entry, key)
+    mc        = config["mc_version"]
+
+    def present():
+        return bool(entry.get("file")) and (Path(directory) / entry["file"]).is_file()
+
+    def lift(text):
+        del entry["condemned"]
+        save_config(config)
+        return "lifted", text
+
+    if c.get("parked"):   # 'clear' moved your file to quarantine
+        if DRY_RUN:
+            PLAN.append(("condemn", name))
+            return "ok", f"would bring your file {c['file']} back from quarantine"
+        if not _restore_patch(entry, directory):
+            return lift(f"your file {c['file']} is gone from quarantine - condemn lifted")
+        save_config(config)
+        print(f"    {name}: brought your file back from quarantine ({c['file']})")
+
+    if c.get("quarantined"):   # a newer version is on trial
+        if not Path(c["quarantined"]).is_file():
+            return lift("your quarantined file no longer exists - condemn lifted")
+        if DRY_RUN:
+            PLAN.append(("condemn", name))
+        else:
+            _status_clear()
+            if _ask(f"\n  {name}: delete your quarantined file {c['file']}? "
+                    f"That lifts the condemn. [y/N]: ") in ("y", "yes"):
+                Path(c["quarantined"]).unlink()
+                return lift(f"deleted the quarantined {c['file']} - condemn lifted")
+    on_trial = bool(c.get("quarantined"))
+
+    if not versions:
+        if error and "not_available" not in error:
+            return "error", error
+        c["no_release"] = True
+        if present():
+            return "ok", f"no {mc} release on Modrinth - kept {entry['file']}"
+        return "missing", (f"no {mc} release on Modrinth, and {entry.get('file') or c['file']} is missing - "
+                           f"put it back or run 'uncondemn'")
+    c.pop("no_release", None)
+    latest  = versions[0]
+    label   = _version_label(latest)
+    primary = _primary_file(latest)
+
+    if on_trial and latest["id"] == c.get("trial"):
+        if present():
+            return "ok", f"{label} on trial - your file is in quarantine"
+        if not primary:
+            return "error", "no downloadable file in API response"
+        _progress(f"  {_dl_verb()} {name}  ({primary['filename']}) ...")
+        try:
+            _download_to(primary["url"], directory, primary["filename"])
+        except Exception as e:
+            print("  FAILED")
+            return "error", str(e)
+        print(_dl_ok())
+        entry["file"], entry["pending"] = primary["filename"], False
+        return "redownloaded", f"{label} on trial - file was missing, downloaded again"
+
+    if latest["id"] in c["versions"]:
+        if not present():
+            return "missing", (f"{label} is condemned, but {entry.get('file') or c['file']} is missing - "
+                               f"put it back or run 'uncondemn'")
+        if on_trial:
+            return "ok", f"newest is the condemned {label} - kept the installed {entry['file']}"
+        return "ok", f"{label} ignored - using your file {entry['file']}"
+
+    # Something you haven't condemned yet.
+    if DRY_RUN:
+        PLAN.append(("condemn", name))
+        return "ok", f"new version {label} - you will be asked about it when applying"
+    _status_clear()
+    date = latest.get("date_published", "")[:10]
+    print(f"\n  {bold(name)} is condemned, and Modrinth has a new version: {label}  {date}")
+    choice = _ask("  [I]nstall it   [C]ondemn it too   [S]kip for now (default): ")
+    if choice in ("c", "condemn"):
+        c["versions"].append(latest["id"])
+        if on_trial and _restore_patch(entry, directory):
+            return "ok", f"{label} condemned - removed the version on trial, your file is back"
+        return "ok", f"{label} condemned too - still using your file"
+    if choice not in ("i", "install"):
+        return "ok", f"{label} skipped for now - you will be asked again next upgrade"
+    if not primary:
+        return "error", "no downloadable file in API response"
+
+    new, old = primary["filename"], entry.get("file")
+    moved = False
+    if not on_trial and present():
+        moved = bool(_quarantine_patch(config, entry, directory))
+    _progress(f"  Downloading {name}  ({new}) ...")
+    try:
+        _download_to(primary["url"], directory, new)
+    except Exception as e:
+        print("  FAILED")
+        if moved:
+            shutil.move(c.pop("quarantined"), str(Path(directory) / c["file"]))
+            print("    Your file was put back.")
+        return "error", str(e)
+    print(_dl_ok())
+    if old and old != new:
+        _follow_config(directory, old, new)
+        delete_file(directory, old)
+    entry["file"], entry["pending"] = new, False
+    if "outdated" in entry:
+        entry["outdated"] = False
+    for k in ("legacy_active", "legacy_active_version", "legacy_versions", "patched", "skipped_version_id"):
+        entry.pop(k, None)
+    if entry.get("choose"):
+        entry["chosen_version_id"] = latest["id"]
+    if not (on_trial or moved):
+        del entry["condemned"]
+        save_config(config)
+        return "updated", f"installed {label} - your file was already missing, so the condemn is lifted"
+    c["trial"] = latest["id"]
+    save_config(config)
+    return "updated", (f"installed {label} - your file is quarantined; the next upgrade asks whether to "
+                       f"delete it ('condemn {entry['slug']}' goes back to it)")
+
+
+def cmd_condemn(config, slug, filename=None):
+    """condemn <slug> <file>: use your fixed file instead of the installed version.
+    condemn <slug>: the version on trial is bad too - back to your file."""
+    entry, key = _find_entry(config, slug)
+    if not entry:
+        print(f"No managed mod/pack with slug '{slug}' found.")
+        return
+    name      = entry.get("name", slug)
+    directory = _condemn_dir(config, entry, key)
+    c         = entry.get("condemned")
+
+    if filename is None:
+        if not c:
+            print(f"'{name}' isn't condemned yet, so it needs your fixed file: condemn {slug} <filename>")
+            print(f"(put the file into {directory} first)")
+        elif c.get("parked"):
+            print(f"'{name}' is condemned; its file was cleared and comes back with the next 'upgrade'.")
+        elif not c.get("quarantined"):
+            print(f"'{name}' is already condemned and using your file {c['file']}.")
+        else:
+            trial = c.get("trial")
+            if not _restore_patch(entry, directory):
+                print(f"The quarantined file for '{name}' is gone - run 'condemn {slug} <filename>' with a new one.")
+                return
+            if trial and trial not in c["versions"]:
+                c["versions"].append(trial)
+            save_config(config)
+            print(f"Condemned the version on trial for '{name}' and restored your file {c['file']}.")
+        return
+
+    if Path(filename).name != filename:
+        print(f"Give just the file name; the file has to be in {directory}.")
+        return
+    if not (Path(directory) / filename).is_file():
+        print(f"'{filename}' not found in {directory}.")
+        print("Copy your fixed file there first, then run this command again.")
+        return
+    _condemn_quarantine(config)   # fails early if there is nowhere to quarantine to
+    mc = config["mc_version"]
+    versions, error = get_all_versions(slug, mc, _condemn_loader(config, key))
+    if error and "not_available" not in error:
+        print(f"Couldn't ask Modrinth ({error}) - nothing was changed.")
+        return
+    versions = versions or []
+
+    known = {}
+    for v in versions:
+        primary = _primary_file(v)
+        if primary:
+            known.setdefault(primary["filename"], v["id"])
+    old = entry.get("file")
+    bad = c.get("trial") if c and c.get("quarantined") and not c.get("parked") else None
+    if not bad and old != filename:
+        bad = known.get(old)           # the version that is installed
+    if not bad and versions:
+        bad = versions[0]["id"]
+
+    if old and old != filename and (Path(directory) / old).is_file():
+        _follow_config(directory, old, filename)
+        if old in known:
+            delete_file(directory, old)
+            print(f"Deleted the downloaded file: {old}")
+        else:
+            # Not something Modrinth can give back for this version - keep it.
+            dest = quarantine_file(_condemn_quarantine(config), Path(directory) / old)
+            print(f"Quarantined the previous file: {old}  →  {dest}")
+
+    versions_out = list(c["versions"]) if c else []
+    if bad and bad not in versions_out:
+        versions_out.append(bad)
+    entry["file"], entry["pending"] = filename, False
+    if "outdated" in entry:
+        entry["outdated"] = False
+    for k in ("legacy_active", "legacy_active_version", "patched", "skipped_version_id", "chosen_version_id"):
+        entry.pop(k, None)
+    entry["condemned"] = {"file": filename, "versions": versions_out}
+    save_config(config)
+
+    condemned = next((v for v in versions if v["id"] == bad), None)
+    what = f"version {_version_label(condemned)}" if condemned else "nothing yet (no release on Modrinth)"
+    print(f"Condemned '{name}': using your file {filename}, ignoring {what}.")
+    print("'upgrade' will ask before installing any other version.")
+    if versions and versions[0]["id"] not in versions_out:
+        print(f"Modrinth already has {_version_label(versions[0])}; the next 'upgrade' asks about it.")
+    if entry.get("frozen"):
+        print("Note: this entry is frozen, so 'upgrade' skips it until you unfreeze it.")
+
+
+def cmd_uncondemn(config, slug):
+    entry, key = _find_entry(config, slug)
+    if not entry:
+        print(f"No managed mod/pack with slug '{slug}' found.")
+        return
+    name = entry.get("name", slug)
+    c    = entry.get("condemned")
+    if not c:
+        print(f"'{name}' is not condemned.")
+        return
+    directory = _condemn_dir(config, entry, key)
+    if c.get("quarantined"):
+        del entry["condemned"]
+        save_config(config)
+        print(f"Condemn lifted for '{name}'. Your file stays in quarantine: {c['quarantined']}")
+        return
+    if (Path(directory) / c["file"]).is_file():
+        _quarantine_patch(config, entry, directory)
+    del entry["condemned"]
+    entry["pending"] = True
+    save_config(config)
+    print(f"Condemn lifted for '{name}'.")
+    if entry.get("frozen"):
+        print("The entry is frozen, so nothing is downloaded until you unfreeze it and upgrade.")
+    else:
+        print("Running upgrade for it...")
+        cmd_upgrade(config, [slug])
+        entry = _find_entry(config, slug)[0]
+    if entry.get("file") == c["file"] and not (Path(directory) / c["file"]).is_file():
+        entry["file"], entry["pending"] = None, True
+        save_config(config)
+
+
+def _condemn_before_remove(config, entry, key):
+    """'remove' must not delete your own file."""
+    c = entry.get("condemned")
+    if not c:
+        return
+    if c.get("quarantined"):
+        print(f"Your condemned file stays in quarantine: {c['quarantined']}")
+    else:
+        _quarantine_patch(config, entry, _condemn_dir(config, entry, key))
+
+
+def _condemn_before_clear(config, entry, key):
+    """'clear' parks your own file in quarantine; the next upgrade brings it back."""
+    c = entry.get("condemned")
+    if c and not c.get("quarantined") and _quarantine_patch(config, entry, _condemn_dir(config, entry, key)):
+        c["parked"] = True
+
+
+def _print_condemned(notes):
+    if not notes:
+        return
+    print("\n⛔ Condemned (your own file instead of a buggy version):")
+    for name, state, text in notes:
+        mark = yellow("⚠") if state in ("missing", "error") else "⛔"
+        print(f"  {mark}  {name}: {text}")
 
 
 # ---------------------------------------------------------------------------
@@ -2968,6 +3393,7 @@ def cmd_unshelf(config):
 # ---------------------------------------------------------------------------
 
 def _clear_mod(config, mod):
+    _condemn_before_clear(config, mod, "mods")
     if mod.get("file"):
         if delete_file(entry_dir(config, mod, "mods_dir"), mod["file"]):
             print(f"  Deleted mod file: {mod['file']}")
@@ -2979,6 +3405,7 @@ def _clear_mod(config, mod):
 
 def _clear_pack(config, pack, dir_key, is_shader):
     packs_dir = entry_dir(config, pack, dir_key)
+    _condemn_before_clear(config, pack, dir_key[:-len("_dir")])
     if pack.get("file"):
         qdir = get_quarantine_dir(config)
         src = Path(packs_dir) / pack["file"]
@@ -3088,6 +3515,8 @@ def _status_of(entry, is_pack):
         tags.append(f"LEGACY:{ver}" if ver else "LEGACY")
     if entry.get("patched"):
         tags.append("PATCHED")
+    if entry.get("condemned"):
+        tags.append("CONDEMNED-TRIAL" if entry["condemned"].get("trial") else "CONDEMNED")
     if entry.get("pending"):
         tags.append("PENDING")
     if not tags:
@@ -3220,7 +3649,8 @@ Options (put them anywhere on the line):
                                   show what would change, then ask before doing it.
 
 Several names can be given at once to upgrade, remove*, freeze, unfreeze,
-clear, unload, load, choose, unchoose, legacy_off*, patch_on and patch_off.
+clear, unload, load, choose, unchoose, legacy_off*, patch_on, patch_off
+and uncondemn.
 
 Commands that move or delete files check whether Minecraft
 is using the profile's folders, and then ask: [R] check again, [A] abort,
@@ -3342,6 +3772,18 @@ Commands:
                                   'link' and forgot the patch variant)
   patch_off <slug>                Clear the PATCHED flag; file stays, next upgrade handles it
                                   normally
+
+  --- Condemn (your own fix for a version with a bug, all categories) ---
+  condemn <slug> <filename>       Use your fixed file instead of the installed version.
+                                  The file must already be in the entry's folder. When a
+                                  new version appears, upgrade asks: [I]nstall it,
+                                  [C]ondemn it too, or [S]kip for now. Installing moves
+                                  your file to quarantine; the next upgrade asks whether
+                                  to delete it, which lifts the condemn.
+  condemn <slug>                  The installed new version is bad too: delete it, bring
+                                  your file back from quarantine and condemn that version
+  uncondemn <slug>                Lift the condemn now (your file goes to quarantine)
+                                  and download the current version
 
   --- Freeze / unload / clear ---
   freeze <slug|all>               Pin: keep the current file, skip updating it
@@ -3474,7 +3916,7 @@ _ALL_COMMANDS = {
     "add_dp", "remove_dp", "add_manual_dp", "remove_manual_dp", "update_manual_dp", "link_dp",
     "legacy_on_dp", "legacy_off_dp",
     "legacy_on_global", "legacy_off_global", "legacy_on_global_rc",
-    "link_patch", "link_patch_rp", "link_patch_sp", "link_patch_dp", "patch_on", "patch_off",
+    "link_patch", "link_patch_rp", "link_patch_sp", "link_patch_dp", "patch_on", "patch_off", "condemn", "uncondemn",
     "freeze", "unfreeze", "unload", "load", "clear",
     "shelf", "unshelf",
     "help",
@@ -3609,7 +4051,7 @@ def _run_profile(profile, cmd, rest):
                 return
 
     # These move or delete files straight away, so ask first if the game is running.
-    if cmd in {"upgrade_chooseall", "upgrade_masterchoose", "remove", "remove_own", "update-manual", "legacy_off", "link", "link_patch", "clear", "remove_rp", "remove_sp", "update_manual_rp", "update_manual_sp", "legacy_off_rp", "legacy_off_sp", "link_rp", "link_sp", "link_patch_rp", "link_patch_sp", "unload", "load", "shelf", "unshelf"} and not _guard(config):
+    if cmd in {"upgrade_chooseall", "upgrade_masterchoose", "remove", "remove_own", "update-manual", "legacy_off", "link", "link_patch", "clear", "condemn", "uncondemn", "remove_rp", "remove_sp", "update_manual_rp", "update_manual_sp", "legacy_off_rp", "legacy_off_sp", "link_rp", "link_sp", "link_patch_rp", "link_patch_sp", "unload", "load", "shelf", "unshelf"} and not _guard(config):
         print("Aborted - nothing was changed.")
         return
 
@@ -3623,6 +4065,7 @@ def _run_profile(profile, cmd, rest):
         "unchoose": cmd_unchoose,
         "patch_on": cmd_patch_on,
         "patch_off": cmd_patch_off,
+        "uncondemn": cmd_uncondemn,
         "freeze": cmd_freeze,
         "unfreeze": cmd_unfreeze,
         "clear": cmd_clear,
@@ -3683,6 +4126,11 @@ def _run_profile(profile, cmd, rest):
     elif cmd == "legacy_on":
         if len(rest) < 2: print(f"Usage: python Mcmods.py {profile} legacy_on <slug> <version1> [version2 ...]"); sys.exit(1)
         cmd_legacy_on(config, rest[0], rest[1:])
+    elif cmd == "condemn":
+        if not rest or len(rest) > 2:
+            print(f"Usage: python Mcmods.py {profile} condemn <slug> [filename]")
+            sys.exit(1)
+        cmd_condemn(config, rest[0], rest[1] if len(rest) > 1 else None)
     elif cmd == "unchoose_all":
         cmd_unchoose_all(config)
     elif cmd == "link":

@@ -1,6 +1,6 @@
 # Minecraft Server Mod Manager — README
 
-**Script:** `Mcmods_server.py` — **Version:** R_1.11 (2026-12-10)
+**Script:** `Mcmods_server.py` — **Version:** R_1.12 (2026-12-11)
 
 This is the **server** variant of the mod manager: it downloads the mods and datapacks you want to run on a Minecraft server from [Modrinth](https://modrinth.com) into a download folder of your choosing, ready to be copied onto the server (or symlinked into it). Unlike the game-profile manager (`Mcmods.py`, see [README.md](README.md)), it has no concept of resource packs or shader packs, and it doesn't touch your actual server installation directly — it's an intermediate staging folder that you move into place yourself.
 
@@ -146,7 +146,7 @@ With the [PowerShell shortcut](#optional-powershell-shortcuts) it's the same, e.
 ```
 python Mcmods_server.py <profile> upgrade sodium lithium
 ```
-`upgrade`, `remove*`, `freeze`, `unfreeze`, `clear`, `choose*`, `unchoose*`, `legacy_off*`, `patch_on` and `patch_off` all take more than one name. Each is handled in turn; a name that doesn't exist is reported and the others still run (`upgrade` is the exception: it stops before changing anything). Put names with spaces in quotes.
+`upgrade`, `remove*`, `freeze`, `unfreeze`, `clear`, `choose*`, `unchoose*`, `legacy_off*`, `patch_on`, `patch_off` and `uncondemn` all take more than one name. Each is handled in turn; a name that doesn't exist is reported and the others still run (`upgrade` is the exception: it stops before changing anything). Put names with spaces in quotes.
 
 ### Several profiles: `-p` and `-pm`
 ```
@@ -301,6 +301,61 @@ What `upgrade` does with a patched entry:
 - Either way, the upgrade summary gets a 🩹 **Patched** block saying which happened. If the patched file has gone missing from the folder, that's flagged there too.
 
 `patch_off` only clears the flag — the file stays, and the next `upgrade` treats the entry like any other one. `clear` also drops the flag, since the file is gone afterwards. The difference to `freeze`: a frozen entry is never checked at all, a patched one is checked on every `upgrade` and lets go on its own.
+
+---
+
+## Condemning a Buggy Version (Your Own Fix)
+
+Use this when the current version of a mod or datapack has a bug that you have fixed yourself. **Condemn** is a stopgap: your fixed file is used instead of the buggy version, and the script asks before anything newer replaces it.
+
+Put the fixed file into the download folder, then:
+
+```
+python Mcmods_server.py <profile> condemn <slug> <filename>
+```
+
+The downloaded buggy file is deleted (Modrinth can always supply it again), and its version is remembered as condemned.
+
+**While nothing new is out**, `upgrade` keeps your file and lists it under ⛔ **Condemned**.
+
+**When Modrinth has a version you haven't condemned**, `upgrade` asks:
+
+| Answer | What happens |
+|---|---|
+| `I` (install) | The new version is installed and your file is moved to a folder next to the download folder, named like it plus `_Quarantine` (set `"quarantine_dir"` in the profile's config to use another one). |
+| `C` (condemn) | That version is condemned as well; you keep your file. |
+| `S` or Enter (skip) | Nothing changes; you're asked again on the next `upgrade`. |
+
+**After installing**, the new version is on trial (`list` shows **CONDEMNED-TRIAL**). The next `upgrade` asks whether to delete the quarantined file:
+
+- **Yes** deletes it and lifts the condemn. The entry updates normally again.
+- **No** (the default) keeps it, and you're asked again next time.
+
+**If the new version is just as broken**, condemn it again, without naming a file:
+
+```
+python Mcmods_server.py <profile> condemn <slug>
+```
+
+The installed new version is deleted, your file comes back from quarantine, and that version is condemned too.
+
+To drop a condemn at any other time:
+
+```
+python Mcmods_server.py <profile> uncondemn <slug>
+```
+
+Your file goes to quarantine and the current version is downloaded.
+
+Good to know:
+
+- Your own file is never deleted by `remove`, `clear`, `uncondemn` or by linking a newer fix; it goes to quarantine. The only thing that deletes it is answering **Yes** to the question above.
+- `clear` keeps the condemn: your file waits in quarantine and the next `upgrade` puts it back.
+- To swap in a better fix, run `condemn <slug> <newfile>` again.
+- `freeze` still wins (a frozen entry is not checked at all). Condemn wins over choose, patched and legacy fallback. After `set-version`, your file is kept while there's no release for the new version, and you're asked as soon as there is one.
+- In a `-wait` preview nothing is asked or moved; the questions come after you apply.
+
+**Condemn or patch?** [Patched files](#patched-files-using-your-own-jar-until-the-author-updates) are for a version that *doesn't exist yet*: the first official release replaces your file on its own. Condemn is for a version that *does* exist but is broken: nothing replaces your file without asking.
 
 ---
 
