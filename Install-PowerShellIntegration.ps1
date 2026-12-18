@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Version: 1.13 (2026-12-18).
+    Version: 1.13.1 (2026-12-18).
 
     Adds 'Minecraft', 'Minecraft_server', and (optionally) 'Minecraft_backup' helper
     functions to your PowerShell profile.
@@ -66,7 +66,7 @@ param(
     [switch]$SkipBackup
 )
 
-$InstallerVersion     = "1.13"
+$InstallerVersion     = "1.13.1"
 $InstallerVersionDate = "2026-12-18"
 
 if ($PSVersionTable.PSVersion.Major -lt 7) {

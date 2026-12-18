@@ -122,7 +122,8 @@ A relative path also works; it's converted to a full one when you add the mod.
 - A folder named after a **different** version is left as written, so you can point a 26.4 profile at a 26.3 build on purpose. It starts following once the profile's version matches it.
 - Only whole folder names count. `my-mod-26.4` or `mc26.4` stay as they are; write `{mc}` yourself there (`my-mod-{mc}`).
 - **Patch versions (since 1.13):** a profile on `26.4` also accepts build folders named `26.4.1`, `26.4.2` and so on (the pattern is `26.4` followed by any number of `.number`; `26.40` does not count). The **highest** one wins; if it has no matching JAR yet, the next lower one (down to `26.4`) is used. So when 26.4.1 comes out, create `my-mod\26.4.1` and your 26.4 profile picks it up, with no change to the registration. In patterns, `{mc}` matches both the folder's version and the profile's version, so `mymod-*mc{mc}.jar` finds `mymod-1.4+mc26.4.1.jar` as well as `mymod-1.4+mc26.4.jar`.
-- This only applies to a whole folder named `{mc}`, not to `my-mod-{mc}`. A profile on `26.4.1` itself still looks for exactly `26.4.1`.
+- A profile on `26.4.1` looks for `26.4.1` first and falls back to `26.4` (not to higher ones such as `26.4.2`), so a folder you made for 26.4 keeps working after you set the profile to 26.4.1.
+- This only applies to a whole folder named `{mc}`, not to `my-mod-{mc}`.
 
 ---
 

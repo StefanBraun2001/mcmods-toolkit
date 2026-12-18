@@ -3,7 +3,7 @@
 """
 Mcmods.py - Minecraft mod/resourcepack/shaderpack manager (Modrinth + manual)
 
-Version: 1.13 (2026-12-18)
+Version: 1.13.1 (2026-12-18)
 
 Single script for every game profile (Main, Side, a test install, ...). The
 profile is now the first CLI argument instead of being baked into the
@@ -177,7 +177,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-SCRIPT_VERSION      = "1.13"
+SCRIPT_VERSION      = "1.13.1"
 SCRIPT_VERSION_DATE = "2026-12-18"
 SCRIPT_DIR          = Path(__file__).parent
 
@@ -2959,14 +2959,18 @@ def _own_candidates(entry):
     if idx is None or not OWN_MC:
         return [exact]
     before = [p.replace("{mc}", OWN_MC) for p in parts[:idx]]
-    rx     = re.compile(rf"^{re.escape(OWN_MC)}(\.\d+)*$")
+    key    = lambda n: [int(x) for x in re.findall(r"\d+", n)]
+    # a profile on 26.4.1 also takes 26.4 (not higher ones); one on 26.4 takes 26.4.x
+    patch  = OWN_MC.count(".") >= 2
+    base   = OWN_MC.rsplit(".", 1)[0] if patch else OWN_MC
+    rx     = re.compile(rf"^{re.escape(base)}(\.\d+)*$")
     names  = {OWN_MC}
     try:
         parent = Path(*before) if before else Path(".")
-        names.update(p.name for p in parent.iterdir() if p.is_dir() and rx.match(p.name))
+        names.update(p.name for p in parent.iterdir() if p.is_dir() and rx.match(p.name)
+                     and (not patch or key(p.name) <= key(OWN_MC)))
     except OSError:
         pass
-    key = lambda n: [int(x) for x in re.findall(r"\d+", n)]
     return [(Path(*before, v, *[p.replace("{mc}", v) for p in parts[idx + 1:]]), v)
             for v in sorted(names, key=key, reverse=True)]
 
