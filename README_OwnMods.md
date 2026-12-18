@@ -1,6 +1,6 @@
 # Own Mods — Setting Up Projects That Work Well With the Toolkit
 
-**For:** `Mcmods.py` and `Mcmods_server.py`, R_1.11 and newer.
+**For:** `Mcmods.py` and `Mcmods_server.py`, 1.11 and newer.
 
 If you develop a mod yourself, or build someone else's from source, you can link its project on your PC to a profile. On every `upgrade`, the script looks into the project's build output folder and copies the newest JAR over if it's new. No copying by hand after a build.
 
@@ -121,7 +121,8 @@ A relative path also works; it's converted to a full one when you add the mod.
 - You don't have to type it for folders: a folder in the path named **exactly** like the profile's version (`26.4`) is turned into `{mc}` by itself. This also happens to own mods added before R_1.11, the next time you run any command on the profile, and the script says so once.
 - A folder named after a **different** version is left as written, so you can point a 26.4 profile at a 26.3 build on purpose. It starts following once the profile's version matches it.
 - Only whole folder names count. `my-mod-26.4` or `mc26.4` stay as they are; write `{mc}` yourself there (`my-mod-{mc}`).
-- The name must match the profile's version exactly: a profile on `26.4.1` looks for a folder called `26.4.1`, not `26.4`.
+- **Patch versions (since 1.13):** a profile on `26.4` also accepts build folders named `26.4.1`, `26.4.2` and so on (the pattern is `26.4` followed by any number of `.number`; `26.40` does not count). The **highest** one wins; if it has no matching JAR yet, the next lower one (down to `26.4`) is used. So when 26.4.1 comes out, create `my-mod\26.4.1` and your 26.4 profile picks it up, with no change to the registration. In patterns, `{mc}` matches both the folder's version and the profile's version, so `mymod-*mc{mc}.jar` finds `mymod-1.4+mc26.4.1.jar` as well as `mymod-1.4+mc26.4.jar`.
+- This only applies to a whole folder named `{mc}`, not to `my-mod-{mc}`. A profile on `26.4.1` itself still looks for exactly `26.4.1`.
 
 ---
 

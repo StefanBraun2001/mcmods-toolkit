@@ -3,7 +3,7 @@
 """
 Mcmods_server.py - Minecraft server mod/datapack manager (Modrinth)
 
-Version: R_1.12 (2026-12-11)
+Version: 1.13 (2026-12-18)
 
 Multi-profile server variant of Mcmods_templatev2.py (each profile is one
 server's mod/datapack set). The profile is the first CLI argument, e.g.
@@ -112,8 +112,8 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-SCRIPT_VERSION      = "R_1.12"
-SCRIPT_VERSION_DATE = "2026-12-11"
+SCRIPT_VERSION      = "1.13"
+SCRIPT_VERSION_DATE = "2026-12-18"
 SCRIPT_DIR          = Path(__file__).parent
 
 CONFIG_FILE    = None  # set in main() once the profile is known
@@ -2355,8 +2355,33 @@ def _own_fill(text):
     return text.replace("{mc}", OWN_MC)
 
 
+def _own_candidates(entry):
+    """(folder, version) pairs for an own mod's build folder, best first.
+    "{mc}" is the profile's version, but a folder named 26.4.1 (26.4.2 ...)
+    also counts for a 26.4 profile; the highest one comes first."""
+    raw   = entry["dir"]
+    exact = (Path(raw.replace("{mc}", OWN_MC)), OWN_MC)
+    parts = list(Path(raw).parts)
+    idx   = next((i for i, p in enumerate(parts) if p == "{mc}"), None)
+    if idx is None or not OWN_MC:
+        return [exact]
+    before = [p.replace("{mc}", OWN_MC) for p in parts[:idx]]
+    rx     = re.compile(rf"^{re.escape(OWN_MC)}(\.\d+)*$")
+    names  = {OWN_MC}
+    try:
+        parent = Path(*before) if before else Path(".")
+        names.update(p.name for p in parent.iterdir() if p.is_dir() and rx.match(p.name))
+    except OSError:
+        pass
+    key = lambda n: [int(x) for x in re.findall(r"\d+", n)]
+    return [(Path(*before, v, *[p.replace("{mc}", v) for p in parts[idx + 1:]]), v)
+            for v in sorted(names, key=key, reverse=True)]
+
+
 def _own_dir(entry):
-    return Path(_own_fill(entry["dir"]))
+    """The build folder in use: the best existing candidate, else the plain one."""
+    cands = _own_candidates(entry)
+    return next((d for d, _ in cands if d.is_dir()), cands[0][0])
 
 
 def _own_template(path, mc_version):
@@ -2385,22 +2410,25 @@ def _own_newest(entry):
     d = _own_dir(entry)
     if not d.is_dir():
         return None, f"build folder not found: {d}"
-    pats    = [_own_fill(p) for p in entry.get("patterns") or []]
-    include = [p.lower() for p in pats if not p.startswith("!")] or ["*.jar"]
-    exclude = [p[1:].lower() for p in pats if p.startswith("!")]
-    found = []
-    for p in d.iterdir():
-        n = p.name.lower()
-        if not p.is_file() or not n.endswith(".jar") or n.endswith(_OWN_SKIP_SUFFIXES):
+    for d, ver in _own_candidates(entry):
+        if not d.is_dir():
             continue
-        if not any(fnmatch.fnmatchcase(n, x) for x in include):
-            continue
-        if any(fnmatch.fnmatchcase(n, x) for x in exclude):
-            continue
-        found.append(p)
-    if not found:
-        return None, f"no matching .jar in {d}"
-    return max(found, key=lambda p: (p.stat().st_mtime, p.name)), None
+        pats    = list(dict.fromkeys(p.replace("{mc}", v) for p in entry.get("patterns") or [] for v in (ver, OWN_MC)))
+        include = [p.lower() for p in pats if not p.startswith("!")] or ["*.jar"]
+        exclude = [p[1:].lower() for p in pats if p.startswith("!")]
+        found = []
+        for p in d.iterdir():
+            n = p.name.lower()
+            if not p.is_file() or not n.endswith(".jar") or n.endswith(_OWN_SKIP_SUFFIXES):
+                continue
+            if not any(fnmatch.fnmatchcase(n, x) for x in include):
+                continue
+            if any(fnmatch.fnmatchcase(n, x) for x in exclude):
+                continue
+            found.append(p)
+        if found:
+            return max(found, key=lambda p: (p.stat().st_mtime, p.name)), None
+    return None, f"no matching .jar in {_own_dir(entry)}"
 
 
 def _own_check(entry, dest_dir):
